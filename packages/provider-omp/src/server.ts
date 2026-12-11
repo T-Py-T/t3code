@@ -5,3 +5,8 @@ export {
   type OmpAdapterV2DriverEnv,
 } from "./server/adapter.ts";
 export { OMP_PROVIDER } from "./server/identity.ts";
+export {
+  formatOmpTranscript,
+  ompPathIsContained,
+  ompWorkflowScriptPath,
+} from "./server/transcript.ts";

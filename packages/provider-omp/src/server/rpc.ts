@@ -25,6 +25,7 @@ export class OmpRpcError extends Schema.TaggedError<OmpRpcError>()("OmpRpcError"
   operation: Schema.String,
   detail: Schema.String,
   cause: Schema.optional(Schema.Defect()),
+  precedingEvents: Schema.optional(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
 }) {
   override get message(): string {
     return `Oh My Pi RPC ${this.operation} failed: ${this.detail}`;
@@ -36,6 +37,7 @@ export class OmpRpcTimeoutError extends Schema.TaggedError<OmpRpcTimeoutError>()
   {
     operation: Schema.String,
     timeoutMs: Schema.Int,
+    precedingEvents: Schema.optional(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
   },
 ) {
   override get message(): string {
@@ -355,20 +357,34 @@ export const makeOmpRpcConnection = Effect.fn("OmpRpc.makeOmpRpcConnection")(fun
     requestGate.withPermits(1)(
       Effect.gen(function* () {
         if (terminal !== undefined) return yield* terminal;
-        const id = `t3-${++requestSequence}`;
+        const id = typeof record.id === "string" ? record.id : `t3-${++requestSequence}`;
         const operation = typeof record.type === "string" ? record.type : "request";
         const deferred = yield* Deferred.make<OmpRpcResponse, OmpRpcError>();
-        pending.set(id, { deferred, precedingEvents: [] });
+        const entry: PendingRequest = { deferred, precedingEvents: [] };
+        pending.set(id, entry);
         const budget = timeoutMs ?? (settled ? REQUEST_TIMEOUT_MS : STARTUP_TIMEOUT_MS);
         const response = yield* Effect.gen(function* () {
           yield* writeLine({ ...record, id });
           return yield* Deferred.await(deferred);
         }).pipe(
+          Effect.mapError(
+            (error) =>
+              new OmpRpcError({
+                operation: error.operation,
+                detail: error.detail,
+                cause: error,
+                precedingEvents: entry.precedingEvents,
+              }),
+          ),
           Effect.timeoutOption(Duration.millis(budget)),
           Effect.ensuring(Effect.sync(() => pending.delete(id))),
         );
         if (response._tag === "None") {
-          return yield* new OmpRpcTimeoutError({ operation, timeoutMs: budget });
+          return yield* new OmpRpcTimeoutError({
+            operation,
+            timeoutMs: budget,
+            precedingEvents: entry.precedingEvents,
+          });
         }
         return response.value;
       }),

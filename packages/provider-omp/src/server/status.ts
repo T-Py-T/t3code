@@ -123,7 +123,15 @@ export const discoverOmpCatalog = Effect.fn("discoverOmpCatalog")(function* (
     ? modelsResponse.data.models
     : modelsResponse.data;
   const listed = Array.isArray(rawModels) ? rawModels : [];
-  const defaultSlug = isOmpRecord(state.data) ? ompString(state.data, "model") : undefined;
+  const selected = isOmpRecord(state.data) ? state.data.model : undefined;
+  const provider = ompString(selected, "provider");
+  const id = ompString(selected, "id") ?? ompString(selected, "modelId");
+  const defaultSlug =
+    provider !== undefined && id !== undefined
+      ? `${provider}/${id}`
+      : typeof selected === "string"
+        ? selected
+        : undefined;
   const discovered = listed.flatMap((entry, index) => {
     const model = modelFromRecord(entry, listed.length === 1 && index === 0);
     return model === undefined ? [] : [model];
@@ -136,12 +144,22 @@ export const discoverOmpCatalog = Effect.fn("discoverOmpCatalog")(function* (
             name: "Default",
             isCustom: false,
             isDefault: true,
-            capabilities: { optionDescriptors: [] },
+            capabilities: thinkingCapabilitiesForOmpModel(
+              selected,
+              isOmpRecord(state.data) ? state.data.thinkingLevels : undefined,
+            ),
           },
         ]
       : discovered.map((model) =>
           defaultSlug !== undefined && model.slug === defaultSlug
-            ? { ...model, isDefault: true }
+            ? {
+                ...model,
+                isDefault: true,
+                capabilities: thinkingCapabilitiesForOmpModel(
+                  selected,
+                  isOmpRecord(state.data) ? state.data.thinkingLevels : undefined,
+                ),
+              }
             : model,
         ),
     customModels,

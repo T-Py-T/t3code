@@ -49,6 +49,9 @@ export interface OmpTodoPhase {
 
 export interface OmpWorkflowProjection {
   readonly generation: number;
+  readonly snapshotSignature: string;
+  readonly stoppedSnapshot?: string;
+  readonly scriptPath?: string;
   readonly runId: string;
   readonly signature: string;
   readonly rootState: "idle" | "running" | "completed";
@@ -59,6 +62,7 @@ export interface OmpWorkflowProjection {
 
 export interface OmpWorkflowInput {
   readonly threadId: string;
+  readonly epoch: string;
   readonly previous: OmpWorkflowProjection | undefined;
   readonly phases: readonly OmpTodoPhase[];
   readonly scriptPath?: string;
@@ -149,6 +153,9 @@ export function projectOmpWorkflow(input: OmpWorkflowInput): OmpWorkflowProjecti
     };
   }
   const signature = signatureOf(input.phases);
+  const snapshotSignature = JSON.stringify(input.phases);
+  if (input.previous?.stoppedSnapshot === snapshotSignature && !input.todoMutation)
+    return input.previous;
   const hasNonTerminal = input.phases.some((phase) =>
     phase.tasks.some((task) => task.status !== "completed" && task.status !== "abandoned"),
   );
@@ -159,7 +166,10 @@ export function projectOmpWorkflow(input: OmpWorkflowInput): OmpWorkflowProjecti
   const generation = needsGeneration
     ? (input.previous?.generation ?? 0) + 1
     : input.previous.generation;
-  const runId = `omp-plan:${input.threadId}:${generation}`;
+  const runId = needsGeneration
+    ? `omp-plan:${input.threadId}:${input.epoch}:${generation}`
+    : input.previous.runId;
+  const scriptPath = input.scriptPath ?? (needsGeneration ? undefined : input.previous?.scriptPath);
   const previousById = new Map(
     (needsGeneration ? [] : (input.previous?.agents ?? [])).map((agent) => [
       agent.nativeTaskId,
@@ -197,7 +207,7 @@ export function projectOmpWorkflow(input: OmpWorkflowInput): OmpWorkflowProjecti
         nativeStatus: nativeStatus(task.status),
         role: "todo",
         ...(task.blocker === undefined ? {} : { blockedReason: task.blocker }),
-        ...(input.scriptPath === undefined ? {} : { transcriptPath: input.scriptPath }),
+        ...(scriptPath === undefined ? {} : { transcriptPath: scriptPath }),
         ...(existing?.queuedAt === undefined
           ? { queuedAt: input.nowMs }
           : { queuedAt: existing.queuedAt }),
@@ -227,11 +237,31 @@ export function projectOmpWorkflow(input: OmpWorkflowInput): OmpWorkflowProjecti
     );
   return {
     generation,
+    snapshotSignature,
+    ...(scriptPath === undefined ? {} : { scriptPath }),
     runId,
     signature,
     rootState: allTerminal ? "completed" : "running",
     agents,
     phases,
     removed,
+  };
+}
+
+export function interruptOmpWorkflow(previous: OmpWorkflowProjection): OmpWorkflowProjection {
+  return {
+    ...previous,
+    rootState: "completed",
+    stoppedSnapshot: previous.snapshotSignature,
+    agents: previous.agents.map((agent) =>
+      agent.nativeStatus === "completed" || agent.nativeStatus === "abandoned"
+        ? agent
+        : {
+            ...agent,
+            state: "failed",
+            nativeStatus: "cancelled",
+            result: "Oh My Pi plan was interrupted.",
+          },
+    ),
   };
 }

@@ -3,11 +3,21 @@ import { createModelCapabilities, getModelSelectionStringOptionValue } from "@t3
 
 import { isOmpRecord } from "./records.ts";
 
-const OMP_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const OMP_THINKING_LEVELS = [
+  "off",
+  "auto",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
 export type OmpThinkingLevel = (typeof OMP_THINKING_LEVELS)[number];
 
 const LABELS: Record<OmpThinkingLevel, string> = {
   off: "Off",
+  auto: "Auto",
   minimal: "Minimal",
   low: "Low",
   medium: "Medium",
@@ -43,19 +53,34 @@ export function supportedOmpThinkingLevel(
   return advertised.find((level): level is OmpThinkingLevel => level === requested);
 }
 
-export function advertisedOmpThinkingLevels(model: unknown): readonly OmpThinkingLevel[] {
+export function advertisedOmpThinkingLevels(
+  model: unknown,
+  selectors?: unknown,
+): readonly OmpThinkingLevel[] {
+  if (Array.isArray(selectors))
+    return OMP_THINKING_LEVELS.filter((level) => selectors.includes(level));
   if (!isOmpRecord(model) || model.reasoning !== true) return [];
+  const thinking = isOmpRecord(model.thinking) ? model.thinking : undefined;
+  if (Array.isArray(thinking?.efforts)) {
+    const efforts = thinking.efforts;
+    return OMP_THINKING_LEVELS.filter(
+      (level) => level === "off" || level === "auto" || efforts.includes(level),
+    );
+  }
   const map = isOmpRecord(model.thinkingLevelMap) ? model.thinkingLevelMap : undefined;
   return OMP_THINKING_LEVELS.filter((level) => {
     const mapped = map?.[level];
-    if (mapped === null) return false;
+    if (mapped === null || (level === "auto" && mapped === undefined)) return false;
     if (level === "xhigh" || level === "max") return mapped !== undefined;
     return true;
   });
 }
 
-export function thinkingCapabilitiesForOmpModel(model: unknown): ModelCapabilities {
-  const levels = advertisedOmpThinkingLevels(model);
+export function thinkingCapabilitiesForOmpModel(
+  model: unknown,
+  selectors?: unknown,
+): ModelCapabilities {
+  const levels = advertisedOmpThinkingLevels(model, selectors);
   if (levels.length === 0) return EMPTY_OMP_MODEL_CAPABILITIES;
   return createModelCapabilities({
     optionDescriptors: [

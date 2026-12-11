@@ -68,7 +68,6 @@ import {
   noteOmpAgentStart,
   noteOmpChildSettled,
   noteOmpChildStart,
-  noteOmpPromptResultNoAgent,
   type OmpSettlementDecision,
   type OmpSettlementState,
 } from "./settlement.ts";
@@ -78,7 +77,12 @@ import {
   requestedOmpThinkingLevel,
   supportedOmpThinkingLevel,
 } from "./thinking.ts";
-import { parseOmpTodoPhases, projectOmpWorkflow, type OmpWorkflowProjection } from "./workflow.ts";
+import {
+  interruptOmpWorkflow,
+  parseOmpTodoPhases,
+  projectOmpWorkflow,
+  type OmpWorkflowProjection,
+} from "./workflow.ts";
 
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 const isSteerDeclined = Schema.is(ProviderAdapter.ProviderAdapterSteerDeclinedError);
@@ -87,7 +91,6 @@ const isRuntimeResponseError = Schema.is(
   ProviderAdapter.ProviderAdapterRuntimeRequestResponseError,
 );
 
-const PLAN_INTERRUPTED = "Oh My Pi plan was interrupted.";
 const CHILD_INTERRUPTED = "Oh My Pi child was interrupted.";
 const COMPUTER_TOOL = /^(?:computer_|preview_)/u;
 
@@ -128,6 +131,18 @@ interface ActiveTurn {
   messageOrdinal: number;
   currentMessageId: string | undefined;
   failure: OrchestrationV2ProviderFailure | undefined;
+  outcome: "completed" | "cancelled" | "failed";
+  rootResultReceived: boolean;
+  readonly prompts: Map<
+    string,
+    {
+      readonly root: boolean;
+      readonly steer:
+        | Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["steerTurn"]>[0]
+        | undefined;
+    }
+  >;
+  usage: unknown;
 }
 
 interface ChildState {
@@ -148,7 +163,10 @@ interface SessionState {
   pendingTodoPhases: ReturnType<typeof parseOmpTodoPhases>;
   sessionFile: string | undefined;
   appliedModel: string | undefined;
-  appliedThinking: string | undefined;
+  baselineModel: string | undefined;
+  baselineThinking: string | undefined;
+  liveModel: unknown;
+  contextUsage: unknown;
   advertised: Map<string, readonly string[]>;
   dialogs: Map<string, Dialog>;
   children: Map<string, ChildState>;
@@ -263,6 +281,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         home,
       });
       if (!launch.ok) return yield* protocol(launch.message);
+      const initialSessionFile = ompSessionFileId(input.initialNativeThreadId);
       const openedAt = yield* DateTime.now;
       const anchorNodeId = IdAllocator.derive.nodeFromProviderItem({
         driver: OMP_PROVIDER,
@@ -277,9 +296,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         lastTurn: undefined,
         pendingChildFrames: [],
         pendingTodoPhases: undefined,
-        sessionFile: ompSessionFileId(input.initialNativeThreadId),
+        sessionFile: undefined,
         appliedModel: undefined,
-        appliedThinking: undefined,
+        baselineModel: undefined,
+        baselineThinking: undefined,
+        liveModel: undefined,
+        contextUsage: undefined,
         advertised: new Map(),
         dialogs: new Map(),
         children: new Map(),
@@ -304,6 +326,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           lastError: null,
         },
       };
+      const workflowEpoch = yield* ids.allocate
+        .plan({ threadId: input.threadId, driver: OMP_PROVIDER })
+        .pipe(
+          Effect.mapError((cause) => protocol("Could not allocate an Oh My Pi plan epoch.", cause)),
+        );
+      let promptSequence = 0;
       const outgoing = yield* Queue.unbounded<Event, AdapterError>();
       const connection = yield* connect({
         command: options.settings.binaryPath,
@@ -365,7 +393,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         state.thread = {
           ...state.thread,
           updatedAt,
-          status: state.turn === undefined ? "idle" : "active",
+          status: state.closed ? "error" : state.turn === undefined ? "idle" : "active",
           pendingBackgroundTasks: pendingTasks(),
           nativeThreadRef: nativeRef(
             state.sessionFile ?? state.thread.nativeThreadRef?.nativeId ?? null,
@@ -383,6 +411,23 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const failStream = Effect.fnUntraced(function* (cause: unknown) {
         if (state.closed) return;
         state.closed = true;
+        if (state.turn !== undefined) {
+          state.turn.failure = makeProviderFailure({
+            message: "Oh My Pi event stream closed.",
+            class: "provider_error",
+          });
+          yield* settleDependents("failed", "Oh My Pi event stream closed.");
+          yield* applyDecision(
+            {
+              _tag: "settle",
+              state: interruptOmpSettlement(state.settlement).state,
+              status: "failed",
+            },
+            "broken",
+          );
+        } else yield* settleDependents("failed", "Oh My Pi event stream closed.");
+        yield* publishSession("error", "Oh My Pi event stream closed.");
+        yield* connection.terminate;
         yield* Queue.fail(
           outgoing,
           new ProviderAdapter.ProviderAdapterEventStreamError({
@@ -394,13 +439,25 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       });
 
       const request = (record: OmpRpcRecord) =>
-        connection.request(record).pipe(Effect.mapError((cause) => protocol(cause.message, cause)));
+        connection.request(record).pipe(
+          Effect.catch((cause) =>
+            Effect.gen(function* () {
+              // Drain inline: an event handler cannot await a barrier advanced by that same handler.
+              yield* applyMany(cause.precedingEvents ?? [], false);
+              return yield* protocol(cause.message, cause);
+            }),
+          ),
+        );
 
-      const applyDecision = Effect.fnUntraced(function* (decision: OmpSettlementDecision) {
+      const applyDecision = Effect.fnUntraced(function* (
+        decision: OmpSettlementDecision,
+        disposition: "reusable" | "broken" = "reusable",
+      ) {
         state.settlement = decision.state;
         if (decision._tag !== "settle" || state.turn === undefined || state.thread === undefined)
           return;
         const turn = state.turn;
+        yield* cancelDialogs("");
         const completedAt = yield* DateTime.now;
         turn.providerTurn = {
           ...turn.providerTurn,
@@ -427,7 +484,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             failureItemOrdinal: 1,
             status: "failed",
             failure,
-            threadDisposition: "reusable",
+            threadDisposition: disposition,
           });
         } else {
           yield* publish({
@@ -438,11 +495,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             runOrdinal: Math.max(1, turn.input.runOrdinal),
             status: decision.status === "cancelled" ? "cancelled" : decision.status,
             failure: null,
-            threadDisposition: "reusable",
+            threadDisposition: disposition,
           });
         }
+        turn.tools.clear();
+        turn.prompts.clear();
         state.turn = undefined;
-        yield* publishSession("ready", null);
+        if (disposition === "reusable") yield* publishSession("ready", null);
         yield* publishThread();
       });
 
@@ -450,6 +509,71 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const file = ompString(data, "sessionFile") ?? ompString(data, "sessionPath");
         if (file !== undefined) state.sessionFile = file;
       };
+
+      const rememberModel = (data: unknown) => {
+        if (!isOmpRecord(data)) return;
+        if (isOmpRecord(data.model)) {
+          state.liveModel = data.model;
+          const provider = ompString(data.model, "provider");
+          const id = ompString(data.model, "id") ?? ompString(data.model, "modelId");
+          if (provider !== undefined && id !== undefined) {
+            const slug = `${provider}/${id}`;
+            if (state.baselineModel === undefined) {
+              state.baselineModel = slug;
+              state.baselineThinking =
+                ompString(data, "configuredThinkingLevel") ?? ompString(data, "thinkingLevel");
+            }
+            state.appliedModel = slug;
+            state.advertised.set(
+              slug,
+              advertisedOmpThinkingLevels(data.model, data.thinkingLevels),
+            );
+          }
+        }
+        state.contextUsage = data.contextUsage ?? state.contextUsage;
+      };
+
+      const reportUsage = Effect.fnUntraced(function* (
+        source: "message" | "snapshot" = "snapshot",
+      ) {
+        const turn = state.turn;
+        if (turn === undefined) return;
+        const usage = turn.usage;
+        const usedTokens =
+          source === "message"
+            ? ompNumber(usage, "totalTokens")
+            : (ompNumber(state.contextUsage, "tokens") ?? ompNumber(usage, "totalTokens"));
+        if (usedTokens === undefined) return;
+        const now = yield* DateTime.now;
+        const count = (value: unknown, key: string) => {
+          const number = ompNumber(value, key);
+          return number === undefined ? undefined : Math.max(0, Math.trunc(number));
+        };
+        const cached = count(usage, "cacheRead");
+        const inputTokens = count(usage, "input");
+        const outputTokens = count(usage, "output");
+        const maxTokens =
+          count(state.contextUsage, "contextWindow") ?? count(state.liveModel, "contextWindow");
+        turn.providerTurn = {
+          ...turn.providerTurn,
+          tokenUsage: {
+            usedTokens: Math.max(0, Math.trunc(usedTokens)),
+            ...(maxTokens === undefined ? {} : { maxTokens }),
+            ...(inputTokens === undefined
+              ? {}
+              : { inputTokens: inputTokens + (cached ?? 0) + (count(usage, "cacheWrite") ?? 0) }),
+            ...(cached === undefined ? {} : { cachedInputTokens: cached }),
+            ...(outputTokens === undefined ? {} : { outputTokens }),
+            updatedAt: DateTime.formatIso(now),
+          },
+        };
+        yield* publish({
+          type: "provider_turn.updated",
+          driver: OMP_PROVIDER,
+          threadId: turn.input.threadId,
+          providerTurn: turn.providerTurn,
+        });
+      });
 
       const projectTodos = Effect.fnUntraced(function* (
         phases: ReturnType<typeof parseOmpTodoPhases>,
@@ -463,6 +587,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const now = yield* DateTime.now;
         const projection = projectOmpWorkflow({
           threadId: state.thread.appThreadId ?? input.threadId,
+          epoch: workflowEpoch,
           previous: state.workflow,
           phases,
           ...(state.scriptPath === undefined ? {} : { scriptPath: state.scriptPath }),
@@ -473,6 +598,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         if (state.workflow?.runId !== projection.runId)
           state.workflowOwner = state.turn ?? state.lastTurn;
         state.workflow = projection;
+        state.scriptPath = undefined;
+        yield* publishWorkflow(projection, now);
+      });
+
+      const publishWorkflow = Effect.fnUntraced(function* (
+        projection: OmpWorkflowProjection,
+        now: DateTime.Utc,
+      ) {
+        if (state.thread === undefined) return;
         const nodeId = IdAllocator.derive.nodeFromProviderItem({
           driver: OMP_PROVIDER,
           nativeItemId: projection.runId,
@@ -503,7 +637,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             agents: projection.agents,
             runHandles: {
               runId: projection.runId,
-              ...(state.scriptPath === undefined ? {} : { scriptPath: state.scriptPath }),
+              ...(projection.scriptPath === undefined ? {} : { scriptPath: projection.scriptPath }),
             },
           },
         };
@@ -558,6 +692,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const response = yield* request({ type: "get_state" }).pipe(Effect.result);
         if (response._tag === "Failure") return;
         rememberSessionFile(response.success.data);
+        rememberModel(response.success.data);
+        yield* reportUsage();
         yield* applyMany(response.success.precedingEvents, false);
         yield* projectTodos(
           parseOmpTodoPhases(
@@ -575,25 +711,35 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           return;
         }
         if (state.suppressUntilNextTurn) return;
-        const status = ompString(record, "status") ?? "running";
         const existing = state.children.get(id);
+        const status = ompString(record, "status") ?? existing?.subagent.status ?? "running";
+        if (state.settledChildIds.has(id)) return;
         if (existing === undefined && isTerminalChild(status)) {
           state.settledChildIds.add(id);
           return;
         }
-        if (existing === undefined && state.settledChildIds.has(id)) return;
         const now = yield* DateTime.now;
         const nodeId =
           existing?.nodeId ??
           IdAllocator.derive.nodeFromProviderItem({
             driver: OMP_PROVIDER,
-            nativeItemId: `subagent:${id}`,
+            nativeItemId: `subagent:${state.thread.id}:${id}`,
           });
-        const role = ompString(record, "agent") ?? existing?.subagent.title ?? "OMP subagent";
-        const description = ompString(record, "description") ?? ompString(record, "task") ?? role;
-        const sessionFile = ompString(record, "sessionFile");
+        const role =
+          ompString(record, "agent") ?? existing?.subagent.activity?.role ?? "OMP subagent";
+        const description =
+          ompString(record, "description") ??
+          ompString(record, "task") ??
+          existing?.subagent.title ??
+          role;
+        const sessionFile =
+          ompString(record, "sessionFile") ?? existing?.subagent.activity?.transcriptPath;
         const agentIndex = ompNumber(record, "index") ?? ompNumber(record, "agentIndex");
-        const lastTool = ompString(record, "lastToolName");
+        const lastTool = ompString(record, "currentTool") ?? ompString(record, "lastToolName");
+        const parentTaskId = ompString(record, "parentToolCallId");
+        const totalTokens = ompNumber(record, "tokens");
+        const toolCalls = ompNumber(record, "toolCount");
+        const durationMs = ompNumber(record, "durationMs");
         const terminal = settle || isTerminalChild(status);
         const mapped = childStatus(status);
         const activity: OmpSubagentActivity = {
@@ -602,11 +748,20 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           ...(lastTool === undefined ? {} : { lastToolName: lastTool }),
           ...(sessionFile === undefined ? {} : { transcriptPath: sessionFile }),
           ...(agentIndex === undefined ? {} : { agentIndex }),
+          ...(parentTaskId === undefined ? {} : { parentTaskId }),
+          ...(totalTokens === undefined
+            ? {}
+            : { totalTokens: Math.max(0, Math.trunc(totalTokens)) }),
+          ...(toolCalls === undefined ? {} : { toolCalls: Math.max(0, Math.trunc(toolCalls)) }),
+          ...(durationMs === undefined ? {} : { durationMs: Math.max(0, Math.trunc(durationMs)) }),
         };
         const subagent: OmpSubagent = {
           id: nodeId,
           threadId: state.thread.appThreadId ?? input.threadId,
-          runId: existing?.subagent.runId ?? (state.turn ?? state.lastTurn)?.input.runId ?? null,
+          runId:
+            existing === undefined
+              ? ((state.turn ?? state.lastTurn)?.input.runId ?? null)
+              : existing.subagent.runId,
           parentNodeId:
             existing?.subagent.parentNodeId ??
             (state.turn ?? state.lastTurn)?.input.rootNodeId ??
@@ -620,9 +775,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           nativeTaskRef: nativeRef(id),
           prompt: description,
           title: description,
-          model: ompString(record, "model") ?? null,
+          model:
+            ompString(record, "modelOverride") ??
+            ompString(record, "model") ??
+            existing?.subagent.model ??
+            null,
           status: terminal ? (mapped === "running" ? "completed" : mapped) : mapped,
-          progress: ompString(record, "progress"),
+          progress:
+            ompString(record, "lastIntent") ??
+            ompString(record, "progress") ??
+            existing?.subagent.progress,
           result: terminal ? (ompString(record, "result") ?? mapped) : null,
           startedAt: existing?.subagent.startedAt ?? now,
           completedAt: terminal ? now : null,
@@ -645,8 +807,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         }
         yield* publish({ type: "subagent.updated", driver: OMP_PROVIDER, subagent });
         if (state.settlement.phase === "settled" && !terminal) {
+          const newlyLate = !state.lateChildIds.has(id);
           state.lateChildIds.add(id);
-          if (state.thread.appThreadId !== null) {
+          if (newlyLate && state.thread.appThreadId !== null) {
             yield* continuations.offer({
               threadId: state.thread.appThreadId,
               providerThreadId: state.thread.id,
@@ -666,6 +829,22 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         yield* publishThread();
       });
 
+      const rememberOutcome = (status: unknown, error: unknown) => {
+        if (state.turn === undefined) return;
+        if (status === "error") {
+          state.turn.outcome = "failed";
+          const code = ompString(error, "code");
+          const httpStatus = ompNumber(error, "httpStatus");
+          state.turn.failure = makeProviderFailure({
+            message: ompString(error, "message") ?? "Oh My Pi provider request failed.",
+            class: code === "cost_cap" || httpStatus === 429 ? "usage_limit" : "provider_error",
+            code,
+            retryable: ompBoolean(error, "retryable") ?? null,
+          });
+        } else if (status === "aborted" && state.turn.outcome !== "failed")
+          state.turn.outcome = "cancelled";
+      };
+
       // One span already covers the session operation that drains these events.
       const applyEvent = Effect.fnUntraced(function* (event: OmpRpcRecord, sync: boolean) {
         const type = ompString(event, "type") ?? "";
@@ -674,7 +853,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           (type.startsWith("subagent_") ||
             type.startsWith("message_") ||
             type.startsWith("tool_") ||
-            type.startsWith("agent_"))
+            type.startsWith("agent_") ||
+            type === "prompt_result")
         ) {
           return;
         }
@@ -691,33 +871,80 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           yield* assistantText(textOf(event.content ?? event.text ?? event.message), false);
           return;
         }
+        if (type === "agent_start") {
+          state.settlement = noteOmpAgentStart(state.settlement);
+          return;
+        }
         if (type === "prompt_result") {
-          if (ompBoolean(event, "agentInvoked") === false)
-            yield* applyDecision(noteOmpPromptResultNoAgent(state.settlement));
-          else state.settlement = noteOmpAgentStart(state.settlement);
+          const turn = state.turn;
+          const id = ompString(event, "id");
+          if (turn === undefined || id === undefined || !turn.prompts.has(id)) return;
+          const ticket = turn.prompts.get(id);
+          if (ticket === undefined) return;
+          const queued = ticket.steer;
+          turn.prompts.delete(id);
+          if (ticket.root) turn.rootResultReceived = true;
+          if (queued !== undefined)
+            yield* publish({
+              type: "steer.updated",
+              driver: OMP_PROVIDER,
+              threadId: queued.threadId,
+              runId: queued.runId,
+              messageId: queued.message.messageId,
+              status: event.status === "completed" ? "completed" : "cancelled",
+            });
+          // A dropped follow-up belongs to its queue entry, not to the root's outcome.
+          if (ticket.root) rememberOutcome(event.status, event.error);
+          if (
+            event.sessionSettled === true &&
+            turn.rootResultReceived &&
+            turn.prompts.size === 0 &&
+            state.settlement.liveChildIds.size === 0
+          )
+            yield* applyDecision({
+              _tag: "settle",
+              state: { ...state.settlement, phase: "settled" },
+              status: turn.outcome,
+            });
           return;
         }
         if (type === "agent_end" || type === "agent_settled") {
           const terminal = ompBoolean(event, "isTerminal") !== false;
-          if (ompString(event, "stopReason") === "error" && state.turn !== undefined) {
-            state.turn.failure = makeProviderFailure({
-              message: ompString(event, "error") ?? "Oh My Pi agent ended with an error.",
-              class: "provider_error",
-            });
-          }
+          const messages = Array.isArray(event.messages) ? event.messages : [];
+          const assistant = messages.findLast(
+            (message) => isOmpRecord(message) && message.role === "assistant",
+          );
+          rememberOutcome(ompString(assistant, "stopReason") ?? event.stopReason, {
+            message: ompString(assistant, "errorMessage") ?? ompString(event, "error"),
+            httpStatus: ompNumber(assistant, "errorStatus"),
+          });
           const decision = noteOmpAgentEnd(state.settlement, terminal);
-          if (decision._tag === "settle" && state.turn?.failure !== undefined) {
-            yield* applyDecision({ ...decision, status: "failed" });
-          } else {
-            yield* applyDecision(decision);
-          }
+          if (
+            decision._tag === "settle" &&
+            state.turn?.rootResultReceived &&
+            state.turn.prompts.size === 0
+          ) {
+            yield* applyDecision({ ...decision, status: state.turn.outcome });
+          } else if (decision._tag === "continue") state.settlement = decision.state;
           if (sync) yield* syncTodos(false);
           return;
         }
         if (type.startsWith("subagent_")) {
           const payload = isOmpRecord(event.payload) ? event.payload : event;
           const progress = isOmpRecord(payload.progress) ? payload.progress : undefined;
-          const child = progress === undefined ? payload : { ...payload, ...progress };
+          const nested = isOmpRecord(payload.event) ? payload.event : undefined;
+          if (
+            type === "subagent_event" &&
+            state.thread !== undefined &&
+            (ompString(payload, "id") === undefined || !state.children.has(String(payload.id)))
+          )
+            return;
+          const child = progress === undefined ? { ...payload } : { ...payload, ...progress };
+          if (nested !== undefined) {
+            if (nested.type === "tool_execution_start") child.lastToolName = nested.toolName;
+            const message = isOmpRecord(nested.message) ? nested.message : undefined;
+            if (message?.role === "assistant") child.progress = textOf(message.content);
+          }
           yield* upsertChild(
             child,
             type === "subagent_lifecycle" && isTerminalChild(ompString(child, "status") ?? ""),
@@ -742,6 +969,20 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             state.turn.currentMessageId ??
             `message-${++state.turn.messageOrdinal}`;
           state.turn.currentMessageId = messageId;
+          state.turn.usage = message.usage ?? event.usage ?? state.turn.usage;
+          yield* reportUsage("message");
+          if (Array.isArray(message.content))
+            for (const block of message.content) {
+              if (!isOmpRecord(block) || block.type !== "toolCall" || typeof block.id !== "string")
+                continue;
+              const name = ompString(block, "name") ?? "";
+              if (COMPUTER_TOOL.test(name)) continue;
+              yield* toolEvent(
+                { toolCallId: block.id, args: block.arguments },
+                "tool_execution_update",
+                name,
+              );
+            }
           const thinking = textOf(message.content, "thinking");
           if (thinking.length > 0)
             yield* reasoningText(thinking, type !== "message_end", messageId);
@@ -774,7 +1015,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               if (script !== undefined) state.scriptPath = script;
             }
           }
-          if (sync && type === "tool_execution_end" && toolName.toLowerCase().includes("todo")) {
+          if (
+            sync &&
+            type === "tool_execution_end" &&
+            event.isError !== true &&
+            toolName.toLowerCase().includes("todo")
+          ) {
             yield* syncTodos(true);
           }
           return;
@@ -1052,31 +1298,51 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       });
 
       const applyModel = Effect.fnUntraced(function* (selection: ModelSelection) {
-        const parsed = parseOmpModelSlug(selection.model);
-        if (parsed !== null && state.appliedModel !== selection.model) {
+        let current = yield* request({ type: "get_state" });
+        yield* afterResponse(current, false);
+        rememberModel(current.data);
+        const selected = selection.model === "default" ? state.baselineModel : selection.model;
+        const parsed = selected === undefined ? null : parseOmpModelSlug(selected);
+        if (parsed !== null && state.appliedModel !== selected) {
           const response = yield* request({
             type: "set_model",
             provider: parsed.provider,
             modelId: parsed.modelId,
           });
           yield* afterResponse(response, false);
-          state.appliedModel = selection.model;
-          state.appliedThinking = undefined;
+          state.appliedModel = selected;
+          if (isOmpRecord(response.data)) {
+            state.liveModel = response.data;
+            state.advertised.set(
+              selected ?? selection.model,
+              advertisedOmpThinkingLevels(response.data),
+            );
+          }
+          const resolved = yield* request({ type: "get_state" });
+          yield* afterResponse(resolved, false);
+          rememberModel(resolved.data);
+          current = resolved;
         }
-        const requested = requestedOmpThinkingLevel(selection);
-        const advertised = state.advertised.get(selection.model) ?? [];
+        const requested =
+          requestedOmpThinkingLevel(selection) ??
+          (selection.model === "default" ? state.baselineThinking : undefined);
+        const advertised = state.advertised.get(selected ?? selection.model) ?? [];
         const level = supportedOmpThinkingLevel(requested, advertised);
-        if (level !== undefined && level !== state.appliedThinking) {
+        if (
+          level !== undefined &&
+          level !==
+            (ompString(current.data, "configuredThinkingLevel") ??
+              ompString(current.data, "thinkingLevel"))
+        ) {
           const response = yield* request({ type: "set_thinking_level", level });
           yield* afterResponse(response, false);
-          state.appliedThinking = level;
         }
       });
 
       const promptPayload = Effect.fnUntraced(function* (
         text: string,
         attachments: readonly ChatAttachment[],
-        streamingBehavior?: string,
+        streamingBehavior?: "steer" | "followUp",
       ) {
         if (text.length > 120_000)
           return yield* protocol("Oh My Pi prompt is longer than 120000 characters.");
@@ -1149,9 +1415,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           messageOrdinal: 0,
           currentMessageId: undefined,
           failure: undefined,
+          outcome: "completed",
+          rootResultReceived: false,
+          prompts: new Map(),
+          usage: undefined,
         };
         state.lastTurn = state.turn;
+        state.lateChildIds.clear();
         state.settlement = beginOmpPrompt(state.settlement);
+        for (const child of state.children.values()) {
+          if (!child.settled) state.settlement = noteOmpChildStart(state.settlement, child.id);
+        }
         activeThreadIds.add(turnInput.providerThread.id);
         yield* publish({
           type: "provider_turn.updated",
@@ -1165,43 +1439,42 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const sendPrompt = Effect.fnUntraced(function* (
         text: string,
         attachments: readonly ChatAttachment[],
-        streamingBehavior?: string,
+        streamingBehavior?: "steer" | "followUp",
+        steer?: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["steerTurn"]>[0],
       ) {
         const payload = yield* promptPayload(text, attachments, streamingBehavior);
-        const response = yield* request(payload);
+        const id = `omp-prompt-${++promptSequence}`;
+        state.turn?.prompts.set(id, { root: streamingBehavior === undefined, steer });
+        const response = yield* request({ ...payload, id }).pipe(
+          Effect.tapError((cause) => failStream(cause)),
+        );
         yield* afterResponse(response, false);
         return response;
       });
 
-      const idleProbe = Effect.fnUntraced(function* (steering: boolean) {
-        if (
-          steering ||
-          state.turn === undefined ||
-          state.settlement.sawAgent ||
-          state.settlement.phase !== "prompted"
-        )
-          return;
-        const response = yield* request({ type: "get_state" });
-        yield* afterResponse(response, false);
-        const streaming = ompBoolean(response.data, "isStreaming");
-        if (streaming === undefined) {
-          return yield* protocol(
-            "Oh My Pi RPC state did not report whether the session is streaming.",
-          );
-        }
-        // A local extension command can await dialogs while isStreaming is false; prompt_result ends it.
+      const switchSession = Effect.fnUntraced(function* (file: string) {
+        const switched = yield* request({ type: "switch_session", sessionPath: file });
+        yield* applyMany(switched.precedingEvents, false);
+        if (ompBoolean(switched.data, "cancelled") === true)
+          return yield* protocol("Oh My Pi cancelled the native session restore.");
+        const current = yield* request({ type: "get_state" });
+        yield* applyMany(current.precedingEvents, false);
+        const loaded = ompString(current.data, "sessionFile");
+        if (loaded === undefined || path.resolve(loaded) !== path.resolve(file))
+          return yield* protocol("Oh My Pi did not confirm the requested native session.");
+        state.sessionFile = loaded;
+        rememberModel(current.data);
       });
 
       const requireThread = Effect.fnUntraced(function* (
         providerThread: OrchestrationV2ProviderThread,
       ) {
-        state.thread = providerThread;
+        if (state.closed) return yield* protocol("Oh My Pi session is closed.");
         const file = ompSessionFileId(providerThread.nativeThreadRef?.nativeId);
         if (file !== undefined && file !== state.sessionFile) {
-          const response = yield* request({ type: "switch_session", sessionPath: file });
-          yield* afterResponse(response, false);
-          state.sessionFile = file;
+          yield* switchSession(file);
         }
+        state.thread = providerThread;
         const initialChildren = state.pendingChildFrames.splice(0);
         for (const child of initialChildren) yield* upsertChild(child, false);
         const initialPhases = state.pendingTodoPhases;
@@ -1211,9 +1484,50 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         return state.thread;
       });
 
+      const settleDependents = Effect.fnUntraced(function* (
+        status: "failed" | "interrupted",
+        reason: string,
+      ) {
+        yield* cancelDialogs("");
+        const now = yield* DateTime.now;
+        for (const child of state.children.values()) {
+          if (child.settled) continue;
+          child.settled = true;
+          state.settledChildIds.add(child.id);
+          child.subagent = {
+            ...child.subagent,
+            status,
+            result: reason,
+            completedAt: now,
+            updatedAt: now,
+          };
+          yield* publish({
+            type: "subagent.updated",
+            driver: OMP_PROVIDER,
+            subagent: child.subagent,
+          });
+        }
+        state.lateChildIds.clear();
+        if (state.workflow !== undefined) {
+          const stopped = interruptOmpWorkflow(state.workflow);
+          state.workflow =
+            status === "interrupted"
+              ? stopped
+              : {
+                  ...stopped,
+                  agents: stopped.agents.map((agent) =>
+                    agent.nativeStatus === "cancelled"
+                      ? { ...agent, nativeStatus: "failed", result: reason }
+                      : agent,
+                  ),
+                };
+          yield* publishWorkflow(state.workflow, now);
+        }
+      });
+
       yield* Stream.fromQueue(connection.events).pipe(
         Stream.runForEach((event) => locked(applyEvent(event, true))),
-        Effect.catchCause((cause) => failStream(cause)),
+        Effect.catchCause((cause) => locked(failStream(cause))),
         Effect.forkIn(scope),
       );
 
@@ -1224,12 +1538,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             protocolVersion: OMP_PROTOCOL_VERSION,
           });
           yield* afterResponse(negotiated, false);
-          if (state.sessionFile !== undefined) {
-            const switched = yield* request({
-              type: "switch_session",
-              sessionPath: state.sessionFile,
-            });
-            yield* afterResponse(switched, false);
+          if (initialSessionFile !== undefined) {
+            yield* switchSession(initialSessionFile);
           }
           const subscribed = yield* request({
             type: "set_subagent_subscription",
@@ -1268,6 +1578,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }
           const current = yield* request({ type: "get_state" });
           yield* afterResponse(current, false);
+          rememberModel(current.data);
           yield* projectTodos(
             parseOmpTodoPhases(isOmpRecord(current.data) ? current.data.todoPhases : undefined),
             false,
@@ -1298,40 +1609,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           const aborted = yield* request({ type: "abort" });
           state.suppressUntilNextTurn = true;
           yield* afterResponse(aborted, false);
-          yield* cancelDialogs("");
-          const now = yield* DateTime.now;
-          for (const child of state.children.values()) {
-            if (child.settled) continue;
-            child.settled = true;
-            child.subagent = {
-              ...child.subagent,
-              status: "interrupted",
-              result: CHILD_INTERRUPTED,
-              completedAt: now,
-              updatedAt: now,
-            };
-            yield* publish({
-              type: "subagent.updated",
-              driver: OMP_PROVIDER,
-              subagent: child.subagent,
-            });
-          }
-          if (state.workflow !== undefined) {
-            state.workflow = {
-              ...state.workflow,
-              rootState: "completed",
-              agents: state.workflow.agents.map((agent) =>
-                agent.nativeStatus === "completed" || agent.nativeStatus === "abandoned"
-                  ? agent
-                  : {
-                      ...agent,
-                      state: "failed",
-                      nativeStatus: "cancelled",
-                      result: PLAN_INTERRUPTED,
-                    },
-              ),
-            };
-          }
+          yield* settleDependents("interrupted", CHILD_INTERRUPTED);
           yield* applyDecision(interruptOmpSettlement(state.settlement));
         },
         (effect, interruptInput) =>
@@ -1437,6 +1715,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         startTurn: (turnInput) =>
           locked(
             Effect.gen(function* () {
+              if (state.closed) return yield* protocol("Oh My Pi session is closed.");
               if (state.thread === undefined) yield* requireThread(turnInput.providerThread);
               const intent = parseOmpPromptIntent(turnInput.message.text);
               const busy =
@@ -1458,20 +1737,14 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 );
                 return;
               }
-              const text = intent.kind === "prompt" ? turnInput.message.text : intent.message;
-              const behavior =
-                intent.kind === "prompt"
-                  ? undefined
-                  : intent.kind === "followUp"
-                    ? "followUp"
-                    : "steer";
+              if (intent.kind !== "prompt")
+                return yield* protocol("Oh My Pi steer and follow-up require an active turn.");
+              const text = turnInput.message.text;
               // Refuse an unreadable or oversized prompt before the turn is running.
-              const payload = yield* promptPayload(text, turnInput.message.attachments, behavior);
-              yield* beginTurn(turnInput);
+              yield* promptPayload(text, turnInput.message.attachments);
               yield* applyModel(turnInput.modelSelection);
-              const response = yield* request(payload);
-              yield* afterResponse(response, false);
-              yield* idleProbe(intent.kind !== "prompt");
+              yield* beginTurn(turnInput);
+              yield* sendPrompt(text, turnInput.message.attachments);
             }).pipe(
               Effect.mapError((cause) => {
                 const protocolError = isProtocolError(cause) ? cause : undefined;
@@ -1514,15 +1787,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 intent.kind === "prompt" ? steerInput.message.text : intent.message,
                 steerInput.message.attachments,
                 intent.kind === "followUp" ? "followUp" : "steer",
+                steerInput,
               );
-              yield* publish({
-                type: "steer.updated",
-                driver: OMP_PROVIDER,
-                threadId: steerInput.threadId,
-                runId: steerInput.runId,
-                messageId: steerInput.message.messageId,
-                status: "completed",
-              });
             }).pipe(
               Effect.mapError((cause) =>
                 isSteerDeclined(cause)
@@ -1622,6 +1888,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               const thread = yield* requireThread(snapshotInput.providerThread);
               const response = yield* request({ type: "get_state" });
               yield* afterResponse(response, true);
+              rememberModel(response.data);
+              yield* reportUsage();
               yield* projectTodos(
                 parseOmpTodoPhases(
                   isOmpRecord(response.data) ? response.data.todoPhases : undefined,
@@ -1661,7 +1929,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         applyModelSelection: (selectionInput) =>
           locked(applyModel(selectionInput.modelSelection).pipe(Effect.asVoid)),
         applyThreadTitle: (titleInput) =>
-          locked(request({ type: "set_session_name", name: titleInput.title }).pipe(Effect.asVoid)),
+          locked(
+            request({ type: "set_session_name", name: titleInput.title }).pipe(
+              Effect.flatMap((response) => afterResponse(response, false)),
+            ),
+          ),
       };
       return runtime;
     }),

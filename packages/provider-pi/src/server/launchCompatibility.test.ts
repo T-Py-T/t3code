@@ -1,5 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodePath from "node:path";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { resolvePiLaunchArgs } from "./mcpInjection.ts";
 import { resolvePiEnvironment } from "./environment.ts";
@@ -35,20 +38,22 @@ it.effect(
   "expands named and environment Pi directories under the owning home without losing a session override",
   () =>
     Effect.gen(function* () {
+      const home = yield* HostProcess.HomeDirectory;
+      const platform = yield* HostProcess.Platform;
       const environment = {
-        HOME: "/home/agent",
+        ...(platform === "win32" ? { USERPROFILE: home } : { HOME: home }),
         PI_CODING_AGENT_DIR: "~/.pi/work",
         PI_CODING_AGENT_SESSION_DIR: "~/recorded-sessions",
       };
       assert.deepEqual(yield* resolvePiEnvironment(undefined, environment), {
-        HOME: "/home/agent",
-        PI_CODING_AGENT_DIR: "/home/agent/.pi/work",
-        PI_CODING_AGENT_SESSION_DIR: "/home/agent/recorded-sessions",
+        ...environment,
+        PI_CODING_AGENT_DIR: NodePath.join(home, ".pi", "work"),
+        PI_CODING_AGENT_SESSION_DIR: NodePath.join(home, "recorded-sessions"),
       });
       assert.deepEqual(yield* resolvePiEnvironment({ agentDir: "~/alternate-pi" }, environment), {
-        HOME: "/home/agent",
-        PI_CODING_AGENT_DIR: "/home/agent/alternate-pi",
-        PI_CODING_AGENT_SESSION_DIR: "/home/agent/recorded-sessions",
+        ...environment,
+        PI_CODING_AGENT_DIR: NodePath.join(home, "alternate-pi"),
+        PI_CODING_AGENT_SESSION_DIR: NodePath.join(home, "recorded-sessions"),
       });
       assert.deepEqual(yield* resolvePiEnvironment({ agentDir: "" }, {}), {});
       assert.equal(environment.PI_CODING_AGENT_DIR, "~/.pi/work");

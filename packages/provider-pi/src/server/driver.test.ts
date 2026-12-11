@@ -4,6 +4,7 @@ import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts"
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -147,6 +148,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
         assert.include(launch?.args ?? [], "--no-approve");
         assert.equal(piUsageReader.kind, "transcripts");
         if (piUsageReader.kind !== "transcripts") return;
+        const path = yield* Path.Path;
         const directories = yield* piUsageReader.directories(
           {
             instanceId: instance.instanceId,
@@ -156,7 +158,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
           },
           { awaitRefresh: false },
         );
-        assert.deepEqual(directories, [{ dir: "/workspace/pi-work/sessions" }]);
+        assert.deepEqual(directories, [{ dir: path.resolve(config.agentDir, "sessions") }]);
       }).pipe(Effect.scoped),
   );
 

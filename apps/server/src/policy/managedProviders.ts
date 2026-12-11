@@ -22,6 +22,8 @@ import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
+import { atomicClient } from "@t3tools/provider-atomic/client";
+import { ompClient } from "@t3tools/provider-omp/client";
 import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 
 interface KnownDriver {
@@ -48,6 +50,8 @@ const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
   museClient,
   openCodeClient,
   piClient,
+  atomicClient,
+  ompClient,
   acpRegistryClient,
 ];
 
@@ -91,6 +95,8 @@ const LAUNCH_CONFIG_FIELDS = [
   "binaryPath",
   "launchArgs",
   "homePath",
+  "agentDir",
+  "trustProjectResources",
   "shadowHomePath",
   "commandPath",
   "commandArgs",
@@ -196,6 +202,12 @@ const HOME_VARIABLES: ReadonlyMap<
     ProviderDriverKind.make("codex"),
     { variable: "CODEX_HOME", fields: ["homePath", "shadowHomePath"] },
   ],
+  [
+    ProviderDriverKind.make("atomic"),
+    { variable: "ATOMIC_CODING_AGENT_DIR", fields: ["agentDir"] },
+  ],
+  [ProviderDriverKind.make("omp"), { variable: "PI_CODING_AGENT_DIR", fields: ["agentDir"] }],
+  [ProviderDriverKind.make("pi"), { variable: "PI_CODING_AGENT_DIR", fields: ["agentDir"] }],
 ]);
 
 const configRecord = (instance: ProviderInstanceConfig | undefined): Record<string, unknown> =>

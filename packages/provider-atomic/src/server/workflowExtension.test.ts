@@ -34,7 +34,8 @@ describe("Atomic workflow extension", () => {
         `export default function register(pi) {
           pi.registerTool({
             name: "workflow",
-            async execute(_id, request) {
+            async execute(_id, request, signal, onUpdate, ctx) {
+              if (signal !== undefined || onUpdate !== undefined || ctx.cwd !== "/workspace") throw new Error("Incompatible tool invocation");
               return { details: { status: "ok", action: request.action } };
             },
           });
@@ -76,7 +77,7 @@ describe("Atomic workflow extension", () => {
         JSON.stringify({ actionId: "act-1", request: { action: "status" } }),
         "utf8",
       ).toString("base64url");
-      yield* Effect.promise(() => handler(encoded, {}));
+      yield* Effect.promise(() => handler(encoded, { cwd: "/workspace" }));
       assert.strictEqual(sent[0]?.customType, "t3:workflow-action");
       assert.strictEqual(sent[0]?.details?.actionId, "act-1");
       assert.strictEqual(sent[0]?.details?.result?.status, "ok");

@@ -11,6 +11,7 @@ import {
   promptText,
   pushRpcChunk,
   sessionFileFromState,
+  sessionIdentityFromStateRecord,
   thinkingLevelFromSelection,
   workflowNoticeFromRecord,
 } from "./protocol.ts";
@@ -50,6 +51,24 @@ describe("Atomic protocol", () => {
       kind: "gap",
       reason: "Atomic session reference is not a file path.",
     });
+  });
+
+  it("reads SDK sessionId without treating sessionLocation as conversation identity", () => {
+    // The 0.10.14 RPC get_state producer names these fields separately.
+    assert.deepStrictEqual(
+      sessionIdentityFromStateRecord({
+        sessionId: "01a2648d-a9ac-73c7-a83d-f1d47f2af6f9",
+        sessionLocation: "/workspace/session.jsonl",
+      }),
+      {
+        sessionId: "01a2648d-a9ac-73c7-a83d-f1d47f2af6f9",
+        sessionLocation: "/workspace/session.jsonl",
+      },
+    );
+    assert.strictEqual(
+      sessionIdentityFromStateRecord({ sessionLocation: "/workspace/session.jsonl" }),
+      undefined,
+    );
   });
 
   it("frames RPC as line feeds and does not split on a unicode line separator", () => {

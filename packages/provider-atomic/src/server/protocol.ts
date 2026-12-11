@@ -120,6 +120,16 @@ export function sessionFileFromStateRecord(data: unknown): AtomicSessionFile {
   return sessionFileFromState(data["sessionFile"] ?? data["sessionPath"]);
 }
 
+export function sessionIdentityFromStateRecord(
+  data: unknown,
+): { readonly sessionId: string; readonly sessionLocation?: string } | undefined {
+  if (!isRecord(data)) return undefined;
+  const sessionId = recordString(data, "sessionId");
+  if (sessionId === undefined) return undefined;
+  const sessionLocation = recordString(data, "sessionLocation");
+  return { sessionId, ...(sessionLocation === undefined ? {} : { sessionLocation }) };
+}
+
 export function streamingFromStateRecord(data: unknown): AtomicStreamingEvidence {
   if (!isRecord(data) || !Object.hasOwn(data, "isStreaming")) return "gap";
   return classifyStreaming(data["isStreaming"]);
@@ -224,6 +234,11 @@ export interface WorkflowLifecycleNotice {
   readonly workflowName: string | undefined;
   readonly status: string | undefined;
   readonly promptMessage: string | undefined;
+  readonly promptId: string | undefined;
+  readonly promptKind: string | undefined;
+  readonly promptOptions: ReadonlyArray<string> | undefined;
+  readonly scriptPath: string | undefined;
+  readonly transcriptDir: string | undefined;
   readonly resultText: string | undefined;
   readonly signature: string;
   readonly target: string;
@@ -280,7 +295,7 @@ function stringList(value: unknown): ReadonlyArray<string> | undefined {
   const ids = value.filter(
     (entry): entry is string => typeof entry === "string" && entry.length > 0,
   );
-  return ids.length === 0 ? undefined : ids;
+  return ids;
 }
 
 function nonNegativeInteger(value: unknown): number | undefined {
@@ -332,8 +347,13 @@ export function workflowNoticeFromRecord(
     workflowName: recordString(data, "workflowName") ?? recordString(data, "name"),
     status,
     promptMessage,
+    promptId: recordString(data, "promptId"),
+    promptKind: recordString(data, "promptKind"),
+    promptOptions: stringList(data["promptOptions"]),
+    scriptPath: recordString(data, "scriptPath"),
+    transcriptDir: recordString(data, "transcriptDir"),
     resultText,
-    signature: [entryType, status ?? "", promptMessage ?? "", resultText ?? ""].join("\u0000"),
+    signature: JSON.stringify([entryType, data]),
     target: `${runId}:${stageId ?? "run"}`,
     fallbackState: workflowFallbackState(resolvedKind),
     nativeStatus: workflowNativeStatus(resolvedKind),
@@ -356,6 +376,7 @@ export function workflowNoticeFromRecord(
 export interface WorkflowActionResult {
   readonly actionId: string;
   readonly ok: boolean;
+  readonly error?: string;
 }
 
 export function workflowActionResultFromRecord(
@@ -374,7 +395,8 @@ export function workflowActionResultFromRecord(
   const result =
     details !== undefined && isRecord(details["result"]) ? details["result"] : undefined;
   if (actionId === undefined || result === undefined) return undefined;
-  return { actionId, ok: result["status"] === "ok" };
+  const error = recordString(result, "error");
+  return { actionId, ok: result["status"] === "ok", ...(error === undefined ? {} : { error }) };
 }
 
 const MAX_RPC_FRAME_BYTES = 64 * 1024 * 1024;

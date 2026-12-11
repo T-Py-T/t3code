@@ -13,7 +13,7 @@ import {
   ATOMIC_WORKFLOW_SOURCE_MAX_BYTES,
   AtomicWorkflowSourceError,
   readAtomicWorkflowSource,
-} from "./workflowSource.ts";
+} from "../server.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 

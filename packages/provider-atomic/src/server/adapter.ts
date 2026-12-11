@@ -15,6 +15,8 @@ import {
   type TurnTokenUsage,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Option from "effect/Option";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -56,13 +58,14 @@ import {
   parseAtomicModelSlug,
   promptText,
   recordString,
-  sessionFileFromStateRecord,
+  sessionIdentityFromStateRecord,
   streamingFromStateRecord,
   thinkingLevelFromSelection,
   workflowActionCommand,
   workflowActionResultFromRecord,
   workflowNoticeFromRecord,
   type WorkflowLifecycleNotice,
+  type WorkflowActionResult,
 } from "./protocol.ts";
 import {
   makeAtomicRpcConnection,
@@ -98,33 +101,58 @@ interface ActiveTurn {
     string,
     { readonly ordinal: number; readonly startedAt: DateTime.Utc }
   >;
-  readonly tools: Map<string, { readonly name: string; readonly input: unknown }>;
+  readonly tools: Map<
+    string,
+    { readonly name: string; readonly input: unknown; readonly output?: unknown }
+  >;
   assistantText: string;
   reasoningText: string;
   assistantKey?: string;
   reasoningKey?: string;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    cacheCreationTokens: number;
+  };
   pendingError?: string;
   interruptRequested?: boolean;
-  controlPrompt: boolean;
   sawProviderActivity: boolean;
   settled: boolean;
 }
 
-interface PendingUi {
+type PendingUi = {
   readonly requestId: RuntimeRequestId;
   readonly atomicRequestId: string;
   readonly method: "confirm" | "select" | "input" | "editor";
-  readonly workflow: boolean;
-}
+  readonly original: OrchestrationV2RuntimeRequest;
+  readonly owner: ActiveTurn;
+} & (
+  | { readonly kind: "dialog" }
+  | { readonly kind: "workflow"; readonly runId: string; readonly stageId?: string }
+);
 
 interface WorkflowRun {
   readonly runId: string;
   readonly nodeId: OrchestrationV2Subagent["id"];
   readonly startedAt: DateTime.Utc;
-  agents: Map<string, AtomicWorkflowAgent>;
-  signatures: Set<string>;
+  readonly owner: ActiveTurn;
+  readonly agents: Map<string, AtomicWorkflowAgent>;
+  readonly signatures: Map<string, string>;
+  status?: WorkflowLifecycleNotice["nativeStatus"];
+  name?: string;
+  prompt?: string;
+  result?: string;
   scriptPath?: string;
   transcriptDir?: string;
+}
+
+function workflowIsLive(run: WorkflowRun): boolean {
+  if (run.status !== undefined)
+    return !["completed", "failed", "cancelled", "abandoned"].includes(run.status);
+  return [...run.agents.values()].some(
+    (agent) => agent.state === "running" || agent.state === "queued",
+  );
 }
 
 const GAP_DETAIL =
@@ -156,7 +184,7 @@ function usageFromState(data: unknown): ThreadTokenUsageSnapshot | undefined {
   if (!isRecord(data)) return undefined;
   const context = isRecord(data["contextUsage"]) ? data["contextUsage"] : undefined;
   const tokens = isRecord(data["tokens"]) ? data["tokens"] : undefined;
-  const used = nonNegative(context?.["tokens"]) ?? nonNegative(tokens?.["total"]);
+  const used = nonNegative(context?.["tokens"]);
   if (used === undefined) return undefined;
   const max = nonNegative(context?.["contextWindow"]);
   const input = nonNegative(tokens?.["input"]);
@@ -172,20 +200,6 @@ function usageFromState(data: unknown): ThreadTokenUsageSnapshot | undefined {
     ...(output === undefined ? {} : { outputTokens: output }),
     ...(total === undefined ? {} : { totalProcessedTokens: total }),
     ...(toolUses === undefined ? {} : { toolUses }),
-  };
-}
-
-function turnUsage(snapshot: ThreadTokenUsageSnapshot | undefined): TurnTokenUsage | undefined {
-  if (snapshot?.inputTokens === undefined || snapshot.outputTokens === undefined) return undefined;
-  return {
-    usageStatus: "complete",
-    usageScope: "main_agent",
-    hasSubagents: false,
-    inputTokens: snapshot.inputTokens,
-    outputTokens: snapshot.outputTokens,
-    ...(snapshot.cachedInputTokens === undefined
-      ? {}
-      : { cachedInputTokens: snapshot.cachedInputTokens }),
   };
 }
 
@@ -257,10 +271,11 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
       const threads = new Map<ProviderThreadId, OrchestrationV2ProviderThread>();
       const workflows = new Map<string, WorkflowRun>();
       const pendingUi = new Map<string, PendingUi>();
-      const workflowSignatures = new Set<string>();
+      const workflowActions = new Map<string, Deferred.Deferred<WorkflowActionResult>>();
+      const hasBackgroundWork = () => [...workflows.values()].some(workflowIsLive);
       let connection: AtomicRpcConnection | undefined;
       let active: ActiveTurn | undefined;
-      let sessionFile: string | undefined;
+
       let contextUsage: ThreadTokenUsageSnapshot | undefined;
       let session: OrchestrationV2ProviderSession = {
         id: input.providerSessionId,
@@ -500,10 +515,19 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
         detail?: string,
       ) {
         const turn = active;
-        if (turn === undefined || turn.settled || turn.controlPrompt) return;
+        if (turn === undefined || turn.settled) return;
         turn.settled = true;
         active = undefined;
+        const current = connection;
+        if (current !== undefined) {
+          // The event consumer owns the barrier; waiting for it here would wait on ourselves.
+          const stats = yield* current.request({ type: "get_session_stats" }).pipe(Effect.result);
+          if (stats._tag === "Success") contextUsage = usageFromState(stats.success.data);
+        }
         const at = yield* DateTime.now;
+        const retainedRuntimeRequestIds = [...pendingUi.values()]
+          .filter((pending) => pending.kind === "workflow")
+          .map((pending) => pending.requestId);
         if (turn.assistantText.length > 0) {
           yield* emitTextItem(turn, "assistant_message", turn.assistantText, false);
         }
@@ -532,11 +556,18 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             status: status === "failed" ? "failed" : status,
             startedAt: turn.startedAt,
             completedAt: at,
-            ...(contextUsage === undefined ? {} : { turnTokenUsage: turnUsage(contextUsage) }),
+            ...(turn.usage === undefined
+              ? {}
+              : {
+                  turnTokenUsage: {
+                    usageStatus: "complete",
+                    usageScope: "main_agent",
+                    hasSubagents: [...workflows.values()].some((run) => run.owner === turn),
+                    ...turn.usage,
+                  } satisfies TurnTokenUsage,
+                }),
           },
-          retainedRuntimeRequestIds: [...pendingUi.values()]
-            .filter((pending) => pending.workflow)
-            .map((pending) => pending.requestId),
+          retainedRuntimeRequestIds,
         });
         if (status === "failed") {
           yield* emit({
@@ -554,6 +585,7 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
                 class: "provider_error",
               }),
             threadDisposition: "reusable",
+            retainedRuntimeRequestIds,
           });
         } else {
           yield* emit({
@@ -565,6 +597,7 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             status,
             failure: null,
             threadDisposition: "reusable",
+            retainedRuntimeRequestIds,
           });
         }
         if (thread !== undefined) {
@@ -575,7 +608,7 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
               updatedAt: at,
               ...(contextUsage === undefined ? {} : { contextUsage }),
             },
-            workflows.size > 0,
+            hasBackgroundWork(),
           );
         }
         yield* touchSession(pendingUi.size > 0 ? "waiting" : "ready", detail);
@@ -584,10 +617,11 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
       const publishWorkflow = Effect.fn("AtomicAdapter.publishWorkflow")(function* (
         notice: WorkflowLifecycleNotice,
       ) {
-        if (workflowSignatures.has(`${notice.target}\u0000${notice.signature}`)) return;
-        workflowSignatures.add(`${notice.target}\u0000${notice.signature}`);
-        const at = yield* DateTime.now;
         const existing = workflows.get(notice.runId);
+        const owner = existing?.owner ?? active;
+        // An unowned notice cannot safely attach itself to an arbitrary thread.
+        if (owner === undefined) return;
+        const at = yield* DateTime.now;
         const run: WorkflowRun = existing ?? {
           runId: notice.runId,
           nodeId: ids.derive.nodeFromProviderItem({
@@ -595,22 +629,34 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             nativeItemId: `workflow:${notice.runId}`,
           }),
           startedAt: at,
+          owner,
           agents: new Map(),
-          signatures: new Set(),
+          signatures: new Map(),
         };
+        if (run.signatures.get(notice.target) === notice.signature) return;
+        run.signatures.set(notice.target, notice.signature);
         workflows.set(notice.runId, run);
+        if (notice.workflowName !== undefined) run.name = notice.workflowName;
+        if (notice.scriptPath !== undefined) run.scriptPath = notice.scriptPath;
+        if (notice.transcriptDir !== undefined) run.transcriptDir = notice.transcriptDir;
+        if (notice.stageId === undefined) {
+          run.status = notice.nativeStatus;
+          if (notice.promptMessage !== undefined) run.prompt = notice.promptMessage;
+          if (notice.resultText !== undefined) run.result = notice.resultText;
+        }
         const stageKey = notice.stageId ?? notice.runId;
         const previous = run.agents.get(stageKey);
         const agent: AtomicWorkflowAgent = {
+          ...previous,
           index: previous?.index ?? run.agents.size,
-          label: notice.workflowName ?? notice.stageId ?? "Workflow",
+          label: previous?.label ?? notice.stageId ?? run.name ?? "Workflow",
           state: fallbackState(notice.nativeStatus),
           ...(notice.stageId === undefined ? {} : { nativeTaskId: notice.stageId }),
           ...(notice.dependsOnTaskIds === undefined
             ? {}
             : { dependsOnTaskIds: notice.dependsOnTaskIds }),
           nativeStatus: notice.nativeStatus,
-          ...(notice.blockedReason === undefined ? {} : { blockedReason: notice.blockedReason }),
+          blockedReason: notice.blockedReason,
           ...(notice.role === undefined ? {} : { role: notice.role }),
           ...(notice.lastToolName === undefined ? {} : { lastToolName: notice.lastToolName }),
           ...(notice.transcriptPath === undefined ? {} : { transcriptPath: notice.transcriptPath }),
@@ -618,22 +664,13 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
           ...(notice.resultText === undefined ? {} : { result: notice.resultText }),
         };
         run.agents.set(stageKey, agent);
-        const thread = active?.input.providerThread ?? [...threads.values()][0];
-        if (thread === undefined) return;
-        const terminal = agent.state === "completed" || agent.state === "failed";
-        if (
-          terminal &&
-          [...run.agents.values()].every(
-            (entry) => entry.state !== "running" && entry.state !== "queued",
-          )
-        ) {
-          workflows.delete(notice.runId);
-        }
+        const terminal = !workflowIsLive(run);
+        const thread = threads.get(owner.input.providerThread.id) ?? owner.input.providerThread;
         const subagent: AtomicSubagent = {
           id: run.nodeId,
-          threadId: thread.appThreadId ?? input.threadId,
-          runId: active?.input.runId ?? null,
-          parentNodeId: active?.input.rootNodeId ?? run.nodeId,
+          threadId: owner.input.threadId,
+          runId: owner.input.runId,
+          parentNodeId: owner.input.rootNodeId,
           origin: "provider_native",
           createdBy: "agent",
           driver: ATOMIC_PROVIDER,
@@ -642,28 +679,35 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
           // Stage and run ids are workflow handles, not Atomic conversation ids.
           childThreadId: null,
           nativeTaskRef: providerRef(notice.runId),
-          prompt: notice.promptMessage ?? "",
-          title: notice.workflowName ?? null,
+          prompt: run.prompt ?? "",
+          title: run.name ?? null,
           model: null,
-          status: terminal ? (agent.state === "failed" ? "failed" : "completed") : "running",
+          status: terminal
+            ? run.status === "failed" ||
+              run.status === "cancelled" ||
+              run.status === "abandoned" ||
+              [...run.agents.values()].some((item) => item.state === "failed")
+              ? "failed"
+              : "completed"
+            : "running",
           workflow: {
-            ...(notice.workflowName === undefined ? {} : { name: notice.workflowName }),
+            ...(run.name === undefined ? {} : { name: run.name }),
             runHandles: {
-              runId: notice.runId,
+              runId: run.runId,
               ...(run.scriptPath === undefined ? {} : { scriptPath: run.scriptPath }),
               ...(run.transcriptDir === undefined ? {} : { transcriptDir: run.transcriptDir }),
             },
             phases: [],
             agents: [...run.agents.values()],
           },
-          result: notice.resultText ?? null,
+          result: run.result ?? null,
           startedAt: run.startedAt,
           completedAt: terminal ? at : null,
           updatedAt: at,
           activity: {
             agentIndex: notice.agentIndex ?? agent.index,
-            ...(notice.role === undefined ? {} : { role: notice.role }),
-            ...(notice.lastToolName === undefined ? {} : { lastToolName: notice.lastToolName }),
+            ...(agent.role === undefined ? {} : { role: agent.role }),
+            ...(agent.lastToolName === undefined ? {} : { lastToolName: agent.lastToolName }),
             ...(notice.totalTokens === undefined ? {} : { totalTokens: notice.totalTokens }),
             ...(notice.inputTokens === undefined ? {} : { inputTokens: notice.inputTokens }),
             ...(notice.cachedInputTokens === undefined
@@ -672,23 +716,77 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             ...(notice.outputTokens === undefined ? {} : { outputTokens: notice.outputTokens }),
             ...(notice.toolCalls === undefined ? {} : { toolCalls: notice.toolCalls }),
             ...(notice.durationMs === undefined ? {} : { durationMs: notice.durationMs }),
-            ...(notice.transcriptPath === undefined
-              ? {}
-              : { transcriptPath: notice.transcriptPath }),
+            ...(agent.transcriptPath === undefined ? {} : { transcriptPath: agent.transcriptPath }),
             ...(notice.stageId === undefined ? {} : { parentTaskId: notice.runId }),
           },
         };
         yield* emit({ type: "subagent.updated", driver: ATOMIC_PROVIDER, subagent });
-        if (thread !== undefined) {
-          yield* publishThread(
-            { ...thread, updatedAt: at },
-            [...workflows.values()].some((entry) =>
-              [...entry.agents.values()].some(
-                (item) => item.state === "running" || item.state === "queued",
-              ),
-            ),
-          );
-        }
+        yield* publishThread({ ...thread, updatedAt: at }, hasBackgroundWork());
+        if (notice.nativeStatus !== "waiting" || notice.promptId === undefined) return;
+        const nativeId = `workflow:${run.runId}:${notice.promptId}`;
+        if ([...pendingUi.values()].some((pending) => pending.atomicRequestId === nativeId)) return;
+        const requestId = yield* ids.allocate.runtimeRequest({
+          driver: ATOMIC_PROVIDER,
+          providerTurnId: owner.providerTurnId,
+          nativeRequestId: nativeId,
+        });
+        const nodeId = ids.derive.approvalNode({ requestId });
+        const original: OrchestrationV2RuntimeRequest = {
+          id: requestId,
+          nodeId,
+          providerTurnId: owner.providerTurnId,
+          nativeRequestRef: providerRef(nativeId, "strong"),
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "live", providerSessionId: input.providerSessionId },
+          createdAt: at,
+          resolvedAt: null,
+        };
+        const method =
+          notice.promptKind === "confirm"
+            ? "confirm"
+            : notice.promptKind === "select"
+              ? "select"
+              : "input";
+        pendingUi.set(String(requestId), {
+          kind: "workflow",
+          requestId,
+          atomicRequestId: nativeId,
+          method,
+          original,
+          owner,
+          runId: run.runId,
+          ...(notice.stageId === undefined ? {} : { stageId: notice.stageId }),
+        });
+        yield* emit({
+          type: "runtime_request.updated",
+          driver: ATOMIC_PROVIDER,
+          threadId: owner.input.threadId,
+          runtimeRequest: original,
+        });
+        yield* emit({
+          type: "turn_item.updated",
+          driver: ATOMIC_PROVIDER,
+          turnItem: {
+            ...itemBase(owner, nativeId, at, null, nativeId),
+            nodeId,
+            status: "waiting",
+            type: "user_input_request",
+            requestId,
+            questions: [
+              {
+                id: `${nativeId}:answer`,
+                header: run.name ?? "Atomic workflow",
+                question: notice.promptMessage ?? "The workflow needs input.",
+                options: (method === "confirm" ? ["Yes", "No"] : (notice.promptOptions ?? [])).map(
+                  (label) => ({ label, description: `Choose ${label}.` }),
+                ),
+                ...(method === "input" ? { allowCustomAnswer: true } : {}),
+              },
+            ],
+          },
+        });
+        yield* touchSession("waiting");
       });
 
       const handle = Effect.fn("AtomicAdapter.handleEvent")(function* (
@@ -700,8 +798,6 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
         if (toolName !== undefined && isComputerUseToolName(toolName)) return;
         const title = recordString(record, "title");
         if (title !== undefined && isComputerUseApprovalTitle(title)) return;
-        const file = sessionFileFromStateRecord(record);
-        if (file.kind === "path") sessionFile = file.path;
         const usage = usageFromState(record["data"] ?? record);
         if (usage !== undefined) contextUsage = usage;
 
@@ -733,7 +829,11 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
         }
 
         const action = workflowActionResultFromRecord(record);
-        if (action !== undefined) return;
+        if (action !== undefined) {
+          const waiter = workflowActions.get(action.actionId);
+          if (waiter !== undefined) yield* Deferred.succeed(waiter, action);
+          return;
+        }
         const notice = workflowNoticeFromRecord(record);
         if (notice !== undefined) {
           yield* publishWorkflow(notice);
@@ -820,7 +920,9 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             requestId,
             atomicRequestId,
             method,
-            workflow: notice !== undefined,
+            kind: "dialog",
+            original: runtimeRequest,
+            owner: turn,
           });
           yield* emit({
             type: "runtime_request.updated",
@@ -889,6 +991,38 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             return;
           }
           if (role !== "assistant") return;
+          const usage = isRecord(message["usage"]) ? message["usage"] : undefined;
+          const inputTokens = nonNegative(usage?.["input"]);
+          const outputTokens = nonNegative(usage?.["output"]);
+          if (inputTokens !== undefined && outputTokens !== undefined) {
+            const previous = turn.usage;
+            turn.usage = {
+              inputTokens:
+                (previous?.inputTokens ?? 0) +
+                inputTokens +
+                (nonNegative(usage?.["cacheRead"]) ?? 0) +
+                (nonNegative(usage?.["cacheWrite"]) ?? 0),
+              outputTokens: (previous?.outputTokens ?? 0) + outputTokens,
+              cachedInputTokens:
+                (previous?.cachedInputTokens ?? 0) + (nonNegative(usage?.["cacheRead"]) ?? 0),
+              cacheCreationTokens:
+                (previous?.cacheCreationTokens ?? 0) + (nonNegative(usage?.["cacheWrite"]) ?? 0),
+            };
+          }
+          const content = message["content"];
+          if (Array.isArray(content)) {
+            const reasoning = content
+              .flatMap((part) =>
+                isRecord(part) &&
+                part["type"] === "thinking" &&
+                typeof part["thinking"] === "string"
+                  ? [part["thinking"]]
+                  : [],
+              )
+              .join("");
+            if (reasoning.length > 0) turn.reasoningText = reasoning;
+          }
+          if (recordString(message, "stopReason") === "aborted") turn.interruptRequested = true;
           if (recordString(message, "stopReason") === "error") {
             turn.pendingError =
               recordString(message, "errorMessage") ?? "Atomic assistant message failed.";
@@ -918,7 +1052,12 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
           const name = toolName ?? previous?.name ?? "Atomic tool";
           if (isComputerUseToolName(name)) return;
           const toolInput = record["args"] ?? previous?.input ?? {};
-          turn.tools.set(toolId, { name, input: toolInput });
+          const output = record["result"] ?? record["partialResult"] ?? previous?.output;
+          turn.tools.set(toolId, {
+            name,
+            input: toolInput,
+            ...(output === undefined ? {} : { output }),
+          });
           const at = yield* DateTime.now;
           const done = type === "tool_execution_end";
           const failed = record["isError"] === true;
@@ -943,9 +1082,7 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
               type: "dynamic_tool",
               toolName: name,
               input: toolInput,
-              ...(record["result"] === undefined && record["partialResult"] === undefined
-                ? {}
-                : { output: record["result"] ?? record["partialResult"] }),
+              ...(output === undefined ? {} : { output }),
             },
           });
           return;
@@ -960,18 +1097,25 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
         }
 
         if (type === "agent_start") return;
-        if (type === "prompt_result" && record["agentInvoked"] === false && !turn.controlPrompt) {
+        if (type === "prompt_result" && record["agentInvoked"] === false) {
           yield* settle(
             turn.pendingError === undefined ? "completed" : "failed",
             turn.pendingError,
           );
           return;
         }
-        if (type === "auto_retry_end" && record["success"] === true) {
-          delete turn.pendingError;
+        if (type === "auto_retry_end") {
+          if (record["success"] === true) delete turn.pendingError;
+          else
+            turn.pendingError =
+              recordString(record, "finalError") ?? turn.pendingError ?? "Atomic retry failed.";
           return;
         }
-        if (type === "agent_settled" && !turn.controlPrompt) {
+        if (type === "agent_continue_error") {
+          turn.pendingError = recordString(record, "errorMessage") ?? "Atomic continuation failed.";
+          return;
+        }
+        if (type === "agent_settled") {
           yield* settle(
             record["aborted"] === true || turn.interruptRequested === true
               ? "interrupted"
@@ -988,6 +1132,10 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
           type === "auto_compaction_start" ||
           type === "auto_compaction_end"
         ) {
+          if (record["willRetry"] === true) delete turn.pendingError;
+          else if (record["unresolvedOverflow"] === true)
+            turn.pendingError =
+              recordString(record, "errorMessage") ?? "Atomic context overflow was not recovered.";
           const at = yield* DateTime.now;
           const done = type.endsWith("_end");
           yield* emit({
@@ -1060,6 +1208,28 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
         return response;
       });
 
+      const workflowAction = Effect.fn("AtomicAdapter.workflowAction")(function* (
+        actionRequest: Record<string, unknown>,
+      ) {
+        const actionId = yield* randomUuidV4;
+        const waiter = yield* Deferred.make<WorkflowActionResult>();
+        workflowActions.set(actionId, waiter);
+        return yield* Effect.gen(function* () {
+          yield* request(
+            atomicPromptRecord({ message: workflowActionCommand(actionId, actionRequest) }),
+          );
+          const result = yield* Deferred.await(waiter).pipe(
+            Effect.timeoutOption(Duration.seconds(30)),
+          );
+          if (Option.isNone(result))
+            return yield* protocolError("Atomic workflow action was not acknowledged.");
+          if (!result.value.ok)
+            return yield* protocolError(
+              result.value.error ?? "Atomic workflow controller refused the action.",
+            );
+        }).pipe(Effect.ensuring(Effect.sync(() => workflowActions.delete(actionId))));
+      });
+
       const applySelection = Effect.fn("AtomicAdapter.applySelection")(function* (
         selection: ProviderAdapter.ProviderAdapterV2OpenSessionInput["modelSelection"],
       ) {
@@ -1112,16 +1282,12 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
         canResumeAfterRestart: false,
         backgroundTasksEndWithProcess: true,
         events: Stream.fromQueue(events),
-        hasPendingBackgroundWork: Effect.sync(() => workflows.size > 0),
+        hasPendingBackgroundWork: Effect.sync(() => hasBackgroundWork()),
         hasPendingBackgroundWorkForThread: (thread) =>
-          Effect.sync(
-            () =>
-              threads.has(thread.id) &&
-              [...workflows.values()].some((run) =>
-                [...run.agents.values()].some(
-                  (agent) => agent.state === "running" || agent.state === "queued",
-                ),
-              ),
+          Effect.sync(() =>
+            [...workflows.values()].some(
+              (run) => run.owner.input.providerThread.id === thread.id && workflowIsLive(run),
+            ),
           ),
         ensureThread: Effect.fn("AtomicAdapter.ensureThread")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
@@ -1137,16 +1303,12 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
           }
           const existing = turnInput.existingProviderThread;
           if (existing !== undefined && !turnInput.forceNewNativeThread) {
-            threads.set(existing.id, existing);
-            yield* ensureConnection(turnInput.title);
-            const nativeId = existing.nativeThreadRef?.nativeId;
-            if (
-              typeof nativeId === "string" &&
-              (nativeId.includes("/") || nativeId.endsWith(".jsonl"))
-            ) {
-              sessionFile = nativeId;
-              yield* request({ type: "switch_session", sessionPath: nativeId });
-            }
+            if (!threads.has(existing.id))
+              return yield* new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                driver: ATOMIC_PROVIDER,
+                threadId: turnInput.threadId,
+                cause: new Error("Atomic cannot restore a native session in a new process."),
+              });
             return existing;
           }
           yield* ensureConnection(turnInput.title);
@@ -1155,26 +1317,14 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
         resumeThread: Effect.fn("AtomicAdapter.resumeThread")(function* (
           turnInput: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
         ) {
-          yield* ensureConnection();
-          const nativeId = turnInput.providerThread.nativeThreadRef?.nativeId;
-          const file =
-            typeof nativeId === "string" && (nativeId.includes("/") || nativeId.endsWith(".jsonl"))
-              ? nativeId
-              : sessionFile;
-          if (turnInput.importedNativeSession && file === undefined) {
+          if (turnInput.importedNativeSession || !threads.has(turnInput.providerThread.id))
             return yield* new ProviderAdapter.ProviderAdapterResumeThreadError({
               driver: ATOMIC_PROVIDER,
               providerSessionId: input.providerSessionId,
               providerThreadId: turnInput.providerThread.id,
               cause: new Error(ATOMIC_PROTOCOL_EVIDENCE.nativeHistoryWithoutSessionFile),
             });
-          }
-          if (file !== undefined) {
-            sessionFile = file;
-            yield* request({ type: "switch_session", sessionPath: file });
-          }
-          threads.set(turnInput.providerThread.id, turnInput.providerThread);
-          return turnInput.providerThread;
+          return threads.get(turnInput.providerThread.id) ?? turnInput.providerThread;
         }),
         injectHistory: () => Effect.succeed(false),
         resumeTurn: (turnInput) =>
@@ -1197,28 +1347,20 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
           readonly providerThread: OrchestrationV2ProviderThread;
           readonly taskId: string;
         }) {
-          const known = [...workflows.values()].find((run) => run.agents.has(turnInput.taskId));
+          const known = [...workflows.values()].find(
+            (run) =>
+              run.owner.input.providerThread.id === turnInput.providerThread.id &&
+              workflowIsLive(run) &&
+              run.agents.has(turnInput.taskId),
+          );
           if (known === undefined || connection === undefined) {
             return yield* protocolError("Atomic has no running workflow stage with that id.");
           }
-          const turn = active;
-          if (turn !== undefined) turn.controlPrompt = true;
-          yield* request(
-            atomicPromptRecord({
-              message: workflowActionCommand("interrupt", {
-                action: "interrupt",
-                runId: known.runId,
-                stageId: turnInput.taskId,
-              }),
-            }),
-            Duration.infinity,
-          ).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                if (turn !== undefined) turn.controlPrompt = false;
-              }),
-            ),
-          );
+          yield* workflowAction({
+            action: "interrupt",
+            runId: known.runId,
+            stageId: turnInput.taskId,
+          });
         }),
         startTurn: Effect.fn("AtomicAdapter.startTurn")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
@@ -1320,7 +1462,6 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             tools: new Map(),
             assistantText: "",
             reasoningText: "",
-            controlPrompt: false,
             sawProviderActivity: false,
             settled: false,
           };
@@ -1409,87 +1550,42 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
             const state = yield* request({ type: "get_state" });
             const usage = usageFromState(state.data);
             if (usage !== undefined) contextUsage = usage;
-            const file = sessionFileFromStateRecord(state.data);
-            if (file.kind === "path") {
-              sessionFile = file.path;
+            const identity = sessionIdentityFromStateRecord(state.data);
+            if (identity !== undefined) {
               const thread = threads.get(turnInput.providerThread.id);
-              if (thread !== undefined) {
+              if (thread !== undefined)
                 yield* publishThread(
                   {
                     ...thread,
-                    nativeThreadRef: providerRef(file.path),
+                    nativeThreadRef: providerRef(identity.sessionId),
                     updatedAt: yield* DateTime.now,
                   },
-                  workflows.size > 0,
+                  hasBackgroundWork(),
                 );
-              }
             }
             const streaming = streamingFromStateRecord(state.data);
-            if (streaming === "settled") yield* settle("completed");
+            if (streaming === "settled")
+              yield* settle(
+                active.interruptRequested === true
+                  ? "interrupted"
+                  : active.pendingError === undefined
+                    ? "completed"
+                    : "failed",
+                active.pendingError,
+              );
             else if (streaming === "gap") yield* settle("failed", GAP_DETAIL);
           }
         }),
-        steerTurn: Effect.fn("AtomicAdapter.steerTurn")(function* (
-          turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
-        ) {
-          if (
-            active === undefined ||
-            active.settled ||
-            active.providerTurnId !== turnInput.providerTurnId
-          ) {
-            return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+        // Regular RPC does not emit the interactive engine's origin/receipt acknowledgements.
+        // Decline before admission so orchestration can preserve attachments and context in a new turn.
+        steerTurn: (turnInput) =>
+          Effect.fail(
+            new ProviderAdapter.ProviderAdapterSteerDeclinedError({
               driver: ATOMIC_PROVIDER,
               providerThreadId: turnInput.providerThread.id,
               providerTurnId: turnInput.providerTurnId,
-            });
-          }
-          if (connection === undefined) {
-            return yield* new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
-              driver: ATOMIC_PROVIDER,
-              providerThreadId: turnInput.providerThread.id,
-            });
-          }
-          yield* emit({
-            type: "steer.updated",
-            driver: ATOMIC_PROVIDER,
-            threadId: turnInput.threadId,
-            runId: turnInput.runId,
-            messageId: turnInput.message.messageId,
-            status: "pending",
-          });
-          const steered = yield* request(
-            atomicPromptRecord({
-              message: turnInput.message.text,
-              streamingBehavior: "steer",
             }),
-            Duration.infinity,
-          ).pipe(Effect.result);
-          if (steered._tag === "Failure") {
-            yield* emit({
-              type: "steer.updated",
-              driver: ATOMIC_PROVIDER,
-              threadId: turnInput.threadId,
-              runId: turnInput.runId,
-              messageId: turnInput.message.messageId,
-              status: "cancelled",
-            });
-            return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
-              driver: ATOMIC_PROVIDER,
-              providerThreadId: turnInput.providerThread.id,
-              providerTurnId: turnInput.providerTurnId,
-              cause: steered.failure,
-            });
-          }
-          yield* emit({
-            type: "steer.updated",
-            driver: ATOMIC_PROVIDER,
-            threadId: turnInput.threadId,
-            runId: turnInput.runId,
-            messageId: turnInput.message.messageId,
-            status: "completed",
-            atPromptStart: true,
-          });
-        }),
+          ),
         interruptTurn: Effect.fn("AtomicAdapter.interruptTurn")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2InterruptInput,
         ) {
@@ -1539,50 +1635,63 @@ export const makeAtomicAdapterV2 = Effect.fn("AtomicAdapter.make")(function* (
               cause: new Error(`Unknown Atomic UI request: ${turnInput.requestId}`),
             });
           }
+          const current = connection;
           const answer = turnInput.answers?.[`${pending.atomicRequestId}:answer`];
-          yield* connection
-            .notify({
-              type: "extension_ui_response",
-              id: pending.atomicRequestId,
-              ...extensionUiResponse({
-                method: pending.method,
-                ...(turnInput.decision === undefined ? {} : { decision: turnInput.decision }),
-                value: answer,
-              }),
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
-                    driver: ATOMIC_PROVIDER,
-                    requestId: turnInput.requestId,
-                    cause,
-                  }),
-              ),
-            );
+          yield* Effect.gen(function* () {
+            if (pending.kind === "workflow") {
+              if (typeof answer !== "string")
+                return yield* protocolError("Atomic workflow responses require an answer.");
+              const run = workflows.get(pending.runId);
+              if (run === undefined || !workflowIsLive(run))
+                return yield* protocolError("Atomic workflow is no longer waiting for input.");
+              yield* workflowAction({
+                action: "send",
+                runId: pending.runId,
+                ...(pending.stageId === undefined ? {} : { stageId: pending.stageId }),
+                promptId: pending.atomicRequestId.slice(`workflow:${pending.runId}:`.length),
+                response: pending.method === "confirm" ? answer.toLowerCase() === "yes" : answer,
+                delivery: "answer",
+              });
+            } else {
+              yield* current.notify({
+                type: "extension_ui_response",
+                id: pending.atomicRequestId,
+                ...extensionUiResponse({
+                  method: pending.method,
+                  ...(turnInput.decision === undefined ? {} : { decision: turnInput.decision }),
+                  value: answer,
+                }),
+              });
+            }
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                  driver: ATOMIC_PROVIDER,
+                  requestId: turnInput.requestId,
+                  cause,
+                }),
+            ),
+          );
           pendingUi.delete(String(turnInput.requestId));
           const at = yield* DateTime.now;
           yield* emit({
             type: "runtime_request.updated",
             driver: ATOMIC_PROVIDER,
+            threadId: pending.owner.input.threadId,
             runtimeRequest: {
-              id: pending.requestId,
-              nodeId: ids.derive.approvalNode({ requestId: pending.requestId }),
-              providerTurnId: active?.providerTurnId ?? null,
-              nativeRequestRef: providerRef(pending.atomicRequestId, "strong"),
-              kind: "user_input",
+              ...pending.original,
               status: "resolved",
-              responseCapability: {
-                type: "live",
-                providerSessionId: input.providerSessionId,
-              },
-              createdAt: at,
               resolvedAt: at,
               ...(turnInput.decision === undefined ? {} : { decision: turnInput.decision }),
               ...(turnInput.answers === undefined ? {} : { answers: turnInput.answers }),
             },
           });
+          yield* touchSession(
+            pendingUi.size > 0 ? "waiting" : active === undefined ? "ready" : "running",
+          );
         }),
+
         readThreadSnapshot: (turnInput) =>
           Effect.fail(
             new ProviderAdapter.ProviderAdapterReadThreadSnapshotError({

@@ -27,7 +27,7 @@ export const ATOMIC_CAPABILITIES: OrchestrationV2ProviderCapabilities = {
     emitsTurnCompleted: true,
     supportsInterrupt: true,
     supportsNativeResume: false,
-    supportsActiveSteering: true,
+    supportsActiveSteering: false,
     supportsSteeringByInterruptRestart: false,
     supportsQueuedMessages: false,
     terminalStatusQuality: "weak",

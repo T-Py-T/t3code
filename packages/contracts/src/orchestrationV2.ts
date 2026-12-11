@@ -1208,6 +1208,22 @@ export const OrchestrationV2Subagent = Schema.Struct({
 });
 export type OrchestrationV2Subagent = typeof OrchestrationV2Subagent.Type;
 
+export function canStopNativeWorkflow(
+  task: Pick<
+    OrchestrationV2Subagent,
+    "driver" | "origin" | "status" | "nativeTaskRef" | "workflow"
+  >,
+): boolean {
+  const custom = task.driver === "atomic" || task.driver === "omp";
+  return (
+    task.workflow !== undefined &&
+    task.origin === "provider_native" &&
+    (custom || task.driver === "claudeAgent") &&
+    (custom ? isOrchestrationV2WorkActive(task.status) : task.status === "running") &&
+    Boolean(task.nativeTaskRef?.nativeId)
+  );
+}
+
 export function isOrchestrationV2WorkActive(
   status: OrchestrationV2ExecutionNode["status"],
 ): boolean {

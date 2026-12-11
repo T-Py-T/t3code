@@ -93,15 +93,16 @@ export const recordAtomicRpcReplay = Effect.fn("AtomicReplay.record")(function* 
     };
     const connection =
       input.connect === undefined
-        ? yield* Effect.gen(function* () {
-            const live = yield* ChildProcessSpawner.ChildProcessSpawner;
-            return yield* makeAtomicRpcConnection(launch).pipe(
-              Effect.provideService(
-                ChildProcessSpawner.ChildProcessSpawner,
-                makeReplayRecordingSpawner(live, entries),
+        ? yield* Effect.service(ChildProcessSpawner.ChildProcessSpawner).pipe(
+            Effect.flatMap((live) =>
+              makeAtomicRpcConnection(launch).pipe(
+                Effect.provideService(
+                  ChildProcessSpawner.ChildProcessSpawner,
+                  makeReplayRecordingSpawner(live, entries),
+                ),
               ),
-            );
-          })
+            ),
+          )
         : yield* input.connect(launch);
     for (const command of commands) {
       if (input.connect !== undefined) {

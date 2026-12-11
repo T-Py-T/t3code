@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import {
   EnvironmentId,
   MessageId,
+  NonNegativeInt,
   NodeId,
   PlanId,
   RunAttemptId,
@@ -18,6 +19,8 @@ import {
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
+  OrchestrationV2Subagent,
+  OrchestrationV2SubagentJson,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
@@ -31,6 +34,14 @@ import {
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
 
+const decodeOrchestrationV2Subagent = Schema.decodeUnknownSync(OrchestrationV2Subagent);
+const decodeLegacyWorkflowAgent = Schema.decodeUnknownSync(
+  Schema.Struct({
+    index: NonNegativeInt,
+    label: TrimmedNonEmptyString,
+    state: Schema.Literals(["queued", "running", "completed", "failed"]),
+  }),
+);
 const decodeOrchestrationV2TurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
 const encodeOrchestrationV2TurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
 const decodeOrchestrationV2ProviderThreadJson = Schema.decodeUnknownSync(
@@ -45,6 +56,75 @@ const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
 );
 
 describe("orchestration V2 contracts", () => {
+  it("preserves custom-provider workflow dependencies, waiting state and child activity on disk and wire", () => {
+    const workflow = {
+      name: "classify-and-act",
+      phases: [{ index: 1, title: "Synthesize" }],
+      agents: [
+        {
+          index: 2,
+          label: "Synthesize",
+          state: "queued",
+          nativeTaskId: "workflow-run-1:wf:synthesize",
+          dependsOnTaskIds: ["workflow-run-1:wf:classify", "workflow-run-1:wf:inspect"],
+          nativeStatus: "waiting",
+          blockedReason: "Waiting for a workflow answer",
+          role: "researcher",
+          lastToolName: "read",
+          transcriptPath: "/workspace/.omp/agent/sessions/research.jsonl",
+        },
+      ],
+    };
+    const activity = {
+      role: "researcher",
+      lastToolName: "read",
+      totalTokens: 1500,
+      toolCalls: 1,
+      transcriptPath: "/workspace/.omp/agent/sessions/research.jsonl",
+      parentTaskId: "workflow-run-1",
+      agentIndex: 2,
+    };
+    const coordinator = decodeOrchestrationV2Subagent({
+      id: "workflow-coordinator",
+      threadId: "thread-1",
+      runId: "run-1",
+      parentNodeId: "node-root-1",
+      origin: "provider_native",
+      createdBy: "agent",
+      driver: "atomic",
+      providerInstanceId: "atomic",
+      providerThreadId: null,
+      childThreadId: null,
+      nativeTaskRef: null,
+      prompt: "Run classify-and-act",
+      title: "Classify and act",
+      model: null,
+      status: "waiting",
+      result: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      workflow,
+      activity,
+    });
+    for (const codec of [
+      OrchestrationV2SubagentJson,
+      Schema.toCodecJson(OrchestrationV2Subagent),
+    ]) {
+      const encode = Schema.encodeSync(codec);
+      const decode = Schema.decodeUnknownSync(codec);
+      const wire: unknown = JSON.parse(JSON.stringify(encode(coordinator)));
+      const restored = decode(wire);
+      expect(restored.workflow).toEqual(workflow);
+      expect(restored.activity).toEqual(activity);
+    }
+    expect(decodeLegacyWorkflowAgent(workflow.agents[0])).toEqual({
+      index: 2,
+      label: "Synthesize",
+      state: "queued",
+    });
+  });
+
   it("decodes thread event types from a newer server as skippable items", () => {
     const decodeWireItems = Schema.decodeUnknownSync(
       Schema.toCodecJson(Schema.Array(OrchestrationV2RpcSchemas.subscribeThread.output)),

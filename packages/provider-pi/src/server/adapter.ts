@@ -82,6 +82,7 @@ import {
 } from "./mcpInjection.ts";
 import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
+import { resolvePiEnvironment } from "./environment.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
 const PI_DRIVER_KIND = PI_PROVIDER;
@@ -482,6 +483,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
   const host = yield* ProviderHost.ProviderHost;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const { continuationRequests } = options;
+  const environment = yield* resolvePiEnvironment(options.settings, options.environment);
 
   const protocolError = (detail: string, payload?: unknown) =>
     new ProviderAdapter.ProviderAdapterProtocolError({
@@ -523,7 +525,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const extensionPath = yield* provideCacheFs(
         materializePiT3McpExtension(host.paths.providerStatusCacheDir),
       );
-      const resolvedLaunchArgs = resolvePiLaunchArgs(options.settings.launchArgs);
+      const resolvedLaunchArgs = resolvePiLaunchArgs(
+        options.settings.launchArgs,
+        options.settings.trustProjectResources,
+      );
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
       }
@@ -554,7 +559,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
-            environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },
+            environment: { ...environment, T3CODE_THREAD_ID: input.threadId },
             mcpSession,
             extensionPath,
             sessionPath,
@@ -3103,7 +3108,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       ) {
         const forkLaunch = buildPiRpcLaunch({
           launchArgs: resolvedLaunchArgs.args,
-          environment: options.environment,
+          environment: environment,
           mcpSession: undefined,
           extensionPath: undefined,
           shortLived: true,
@@ -3462,7 +3467,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
 
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
-        const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
+        const thinking =
+          getModelSelectionStringOptionValue(modelSelection, "thinking") ??
+          getModelSelectionStringOptionValue(modelSelection, "reasoningEffort");
         // pi.setModel and /preset can change the model without an RPC event.
         // Confirm cached selections against Pi before skipping them.
         const modelCached =

@@ -2206,8 +2206,8 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each([false, true, "previous"] as const)(
-    "resets applied thinking when returning to Pi default (failed first restore: %s)",
+  it.effect.each([false, true, "previous", "legacy", "canonical-over-legacy"] as const)(
+    "preserves saved thinking and restores Pi default (selection: %s)",
     (failFirstRestore) =>
       Effect.gen(function* () {
         const fake = yield* makeFakePi;
@@ -2227,20 +2227,34 @@ describe("PiAdapterV2", () => {
         yield* startTurn(runtime, providerThread, "default", [], "Hello pi", {
           instanceId: PI_INSTANCE_ID,
           model: "anthropic/model-a",
-          options: [{ id: "thinking", value: "high" }],
+          options:
+            failFirstRestore === "legacy"
+              ? [{ id: "reasoningEffort", value: "high" }]
+              : [
+                  { id: "thinking", value: "high" },
+                  ...(failFirstRestore === "canonical-over-legacy"
+                    ? [{ id: "reasoningEffort", value: "low" }]
+                    : []),
+                ],
         });
         const modelRequest = yield* fake.takeRequest("set_model");
         assert.equal(modelRequest["provider"], "anthropic");
         assert.equal(modelRequest["modelId"], "model-a");
-        const levelRequest = yield* fake.takeRequest("set_thinking_level");
-        assert.equal(levelRequest["level"], "high");
         yield* fake.takeRequest("prompt");
+        const thinkingAndPromptRequests = fake
+          .allRequests()
+          .filter((request) => request.type === "set_thinking_level" || request.type === "prompt");
+        assert.deepEqual(
+          thinkingAndPromptRequests.map((request) => request.type),
+          ["set_thinking_level", "prompt"],
+        );
+        assert.equal(thinkingAndPromptRequests[0]?.["level"], "high");
         yield* fake.emit({ type: "agent_start" });
         yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
         yield* fake.emit({ type: "agent_settled" });
         yield* takeEvent((event) => event.type === "turn.terminal");
 
-        if (failFirstRestore) {
+        if (failFirstRestore === true || failFirstRestore === "previous") {
           fake.failNextThinking();
           const result = yield* startTurn(
             runtime,

@@ -14,6 +14,7 @@ import {
 } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { PiSettings } from "../settings.ts";
+import { resolvePiEnvironment } from "./environment.ts";
 import { PI_ARGUMENTS_WITH_VALUES, resolvePiLaunchArgs } from "./mcpInjection.ts";
 
 const PiScanState = Schema.Struct({ sessionId: Schema.mutableKey(Schema.String) });
@@ -135,7 +136,8 @@ export const piUsageReader: ProviderUsageReader<PiSettings, Path.Path> = {
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;
-    const launchHome = piHome(environment, home, platform);
+    const processEnv = yield* resolvePiEnvironment(config, environment);
+    const launchHome = piHome(processEnv, home, platform);
     const sessionDirArg = config === undefined ? undefined : piLaunchSessionDir(config.launchArgs);
     const launchDir =
       sessionDirArg === undefined ? undefined : expandHomePath(sessionDirArg, launchHome);
@@ -144,7 +146,7 @@ export const piUsageReader: ProviderUsageReader<PiSettings, Path.Path> = {
       ...(launchDir !== undefined && path.isAbsolute(launchDir)
         ? [{ dir: path.resolve(launchDir) }]
         : []),
-      { dir: resolvePiSessionsDir(environment, launchHome, path) },
+      { dir: resolvePiSessionsDir(processEnv, launchHome, path) },
     ];
   }),
 };

@@ -187,6 +187,13 @@ describe("provider enabled defaults", () => {
   it("resolves instance enabled state with explicit false winning", () => {
     const cursor = ProviderDriverKind.make("cursor");
     const codex = ProviderDriverKind.make("codex");
+    for (const driver of ["atomic", "omp"]) {
+      const kind = ProviderDriverKind.make(driver);
+      expect(resolveProviderInstanceEnabled({ driver: kind, config: {} })).toBe(false);
+      expect(resolveProviderInstanceEnabled({ driver: kind, enabled: true, config: {} })).toBe(
+        true,
+      );
+    }
     expect(resolveProviderInstanceEnabled({ driver: cursor, config: {} })).toBe(false);
     expect(resolveProviderInstanceEnabled({ driver: codex, config: {} })).toBe(true);
     expect(

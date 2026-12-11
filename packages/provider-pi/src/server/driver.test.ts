@@ -18,6 +18,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type { PiSettings } from "../settings.ts";
 import { PiDriver } from "./driver.ts";
+import { piUsageReader } from "./usage.ts";
 
 const layerTest = Layer.mergeAll(
   TestProviderHost.layer({
@@ -127,6 +128,38 @@ const create = (config: Partial<PiSettings> = {}, enabled = true) =>
   });
 
 it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+  it.effect(
+    "uses an imported agent directory for workspace discovery and usage instead of ambient Pi state",
+    () =>
+      Effect.gen(function* () {
+        const { spawner, launches } = yield* makePiSpawner();
+        const config = {
+          ...PiDriver.defaultConfig(),
+          agentDir: "/workspace/pi-work",
+          trustProjectResources: false,
+        };
+        const instance = yield* create(config).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        yield* instance.snapshotForCwd!("/first");
+        const launch = launches.find((entry) => entry.options.cwd === "/first");
+        assert.equal(launch?.options.env?.PI_CODING_AGENT_DIR, "/workspace/pi-work");
+        assert.include(launch?.args ?? [], "--no-approve");
+        assert.equal(piUsageReader.kind, "transcripts");
+        if (piUsageReader.kind !== "transcripts") return;
+        const directories = yield* piUsageReader.directories(
+          {
+            instanceId: instance.instanceId,
+            config,
+            environment: { PI_CODING_AGENT_DIR: "/isolated-pi" },
+            configured: true,
+          },
+          { awaitRefresh: false },
+        );
+        assert.deepEqual(directories, [{ dir: "/workspace/pi-work/sessions" }]);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps each workspace's skills and commands separate from the machine catalog", () =>
     Effect.gen(function* () {
       const { spawner, launches } = yield* makePiSpawner();

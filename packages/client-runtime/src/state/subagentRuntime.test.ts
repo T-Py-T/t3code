@@ -53,6 +53,106 @@ const groupsOf = (subagents: ReadonlyArray<ProjectedSubagent>) =>
   deriveWorkflowGroups(projectedSubagentsToRuntime(subagents));
 
 describe("projectedSubagentsToRuntime workflow expansion", () => {
+  it("preserves Atomic stage identity, dependency edges and a waiting join", () => {
+    const rows = projectedSubagentsToRuntime([
+      subagent({
+        workflow: {
+          name: "classify-and-act",
+          phases: [],
+          agents: [
+            member({ index: 0, nativeTaskId: "classify", state: "completed" }),
+            member({ index: 1, nativeTaskId: "inspect", state: "completed" }),
+            member({
+              index: 2,
+              label: "Synthesize",
+              nativeTaskId: "synthesize",
+              dependsOnTaskIds: ["classify", "inspect"],
+              nativeStatus: "waiting",
+              state: "queued",
+              blockedReason: "Waiting for a workflow answer",
+            }),
+          ],
+        },
+      }),
+    ]);
+    expect(rows[3]).toMatchObject({
+      id: "coordinator:task:synthesize",
+      nativeTaskId: "synthesize",
+      dependsOnTaskIds: ["coordinator:task:classify", "coordinator:task:inspect"],
+      nativeStatus: "waiting",
+      status: "waiting",
+      blockedReason: "Waiting for a workflow answer",
+    });
+  });
+
+  it.each([
+    ["paused", "running", "waiting"],
+    ["abandoned", "running", "cancelled"],
+    ["paused", "completed", "waiting"],
+    ["waiting", "completed", "waiting"],
+    ["running", "completed", "running"],
+  ] as const)(
+    "keeps the native %s outcome when its coordinator is %s",
+    (nativeStatus, coordinatorStatus, status) => {
+      const [, task] = projectedSubagentsToRuntime([
+        subagent({
+          status: coordinatorStatus,
+          workflow: { phases: [], agents: [member({ state: "queued", nativeStatus })] },
+        }),
+      ]);
+      expect(task?.status).toBe(status);
+      expect(task?.nativeStatus).toBe(nativeStatus);
+    },
+  );
+
+  it("retains OMP child activity and links only its own instance's parent", () => {
+    const providerInstanceId = ProviderInstanceId.make("omp-work");
+    const parentRef: NonNullable<OrchestrationV2Subagent["nativeTaskRef"]> = {
+      driver: ProviderDriverKind.make("omp"),
+      nativeId: "parent-run",
+      strength: "strong",
+    };
+    const [, , child] = projectedSubagentsToRuntime([
+      subagent({ id: "parent", providerInstanceId, nativeTaskRef: parentRef }),
+      subagent({
+        id: "other-instance-parent",
+        providerInstanceId: ProviderInstanceId.make("omp-personal"),
+        nativeTaskRef: parentRef,
+      }),
+      subagent({
+        id: "child",
+        providerInstanceId,
+        nativeTaskRef: { ...parentRef, nativeId: "child-run" },
+        activity: {
+          role: "researcher",
+          lastToolName: "read",
+          totalTokens: 1500,
+          inputTokens: 1000,
+          outputTokens: 500,
+          toolCalls: 1,
+          durationMs: 1500,
+          transcriptPath: "/workspace/.omp/agent/sessions/research.jsonl",
+          agentIndex: 2,
+          parentTaskId: "parent-run",
+        },
+      }),
+    ]);
+    expect(child).toMatchObject({
+      role: "researcher",
+      lastToolName: "read",
+      usage: {
+        totalTokens: 1500,
+        inputTokens: 1000,
+        outputTokens: 500,
+        toolUses: 1,
+        durationMs: 1500,
+      },
+      outputFile: "/workspace/.omp/agent/sessions/research.jsonl",
+      agentIndex: 2,
+      parentAgentId: "parent",
+    });
+  });
+
   it("uses a settled member's wall-clock completion separately from its execution duration", () => {
     const [, settled] = projectedSubagentsToRuntime([
       subagent({

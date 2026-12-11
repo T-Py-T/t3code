@@ -1014,16 +1014,20 @@ describe("Oh My Pi adapter", () => {
       const phases = [
         { name: "Plan", tasks: [{ content: "Read README.md", status: "in_progress" }] },
       ];
+      let visiblePhases: unknown[] = [];
       const session = yield* openScripted({
-        state: ok({ todoPhases: phases, isStreaming: false }),
+        reply: (record) =>
+          Effect.succeed(record.type === "get_state" ? ok({ todoPhases: visiblePhases }) : ok()),
       });
+      yield* send(session.runtime, session.thread, "read the log");
+      visiblePhases = phases;
+      yield* session.runtime.readThreadSnapshot({ providerThread: session.thread });
       const recovered = yield* session.until(
         (event) => event.type === "subagent.updated" && event.subagent.workflow !== undefined,
       );
       const taskId = recovered.find((event) => event.type === "subagent.updated")?.subagent
         .nativeTaskRef?.nativeId;
       assert.ok(taskId);
-      yield* send(session.runtime, session.thread, "read the log");
       assert.ok(session.runtime.stopTask);
       yield* session.runtime.stopTask!({ providerThread: session.thread, taskId: taskId! });
       const stopped = yield* session.until((event) => event.type === "turn.terminal");
@@ -1043,6 +1047,50 @@ describe("Oh My Pi adapter", () => {
         snapshot.find((event) => event.type === "subagent.updated")?.subagent.status,
         "completed",
       );
+    }),
+  );
+
+  it.effect("refuses a stale workflow Stop instead of interrupting another run", () =>
+    Effect.gen(function* () {
+      let phases: unknown[] = [];
+      const session = yield* openScripted({
+        reply: (record) =>
+          Effect.succeed(record.type === "get_state" ? ok({ todoPhases: phases }) : ok()),
+      });
+      yield* send(session.runtime, session.thread, "read the log");
+      phases = [{ name: "Plan", tasks: [{ content: "Read README.md", status: "in_progress" }] }];
+      yield* session.runtime.readThreadSnapshot({ providerThread: session.thread });
+      const original = yield* session.until(
+        (event) => event.type === "subagent.updated" && event.subagent.workflow !== undefined,
+      );
+      const taskId = original.find((event) => event.type === "subagent.updated")?.subagent
+        .nativeTaskRef?.nativeId;
+      assert.ok(taskId);
+      yield* Queue.offer(session.incoming, {
+        type: "prompt_result",
+        id: session.sent.findLast((record) => record.type === "prompt")?.id,
+        status: "completed",
+        agentInvoked: true,
+        sessionSettled: true,
+      });
+      yield* session.until((event) => event.type === "turn.terminal");
+      yield* send(session.runtime, session.thread, "summarize the completed investigation");
+      const outcome = yield* session.runtime.stopTask!({
+        providerThread: session.thread,
+        taskId: taskId!,
+      }).pipe(Effect.result);
+      assert.equal(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") assert.isTrue(isProtocolError(outcome.failure));
+      assert.equal(session.sent.filter((record) => record.type === "abort").length, 0);
+      yield* Queue.offer(session.incoming, {
+        type: "command_output",
+        text: "Later turn remains active",
+      });
+      const continued = yield* session.until(
+        (event) =>
+          event.type === "message.updated" && event.message.text === "Later turn remains active",
+      );
+      assert.isFalse(continued.some((event) => event.type === "turn.terminal"));
     }),
   );
 

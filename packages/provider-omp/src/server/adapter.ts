@@ -1806,15 +1806,21 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         stopTask: (stopInput) =>
           locked(
             Effect.gen(function* () {
-              const matchesChild =
-                state.children.has(stopInput.taskId) || state.workflow?.runId === stopInput.taskId;
-              if (!matchesChild) return;
-              if (state.turn === undefined) {
-                return yield* protocol("Oh My Pi cannot stop one child without an active turn.");
+              const owner = state.workflowOwner;
+              if (
+                state.workflow?.runId !== stopInput.taskId ||
+                owner === undefined ||
+                state.turn === undefined ||
+                owner.providerTurnId !== state.turn.providerTurnId ||
+                state.settlement.phase === "settled"
+              ) {
+                return yield* protocol(
+                  "Oh My Pi can only stop a workflow owned by its active turn; independent background and per-child Stop are unsupported.",
+                );
               }
               yield* interruptUnlocked({
                 providerThread: stopInput.providerThread,
-                providerTurnId: state.turn.providerTurnId,
+                providerTurnId: owner.providerTurnId,
               });
             }),
           ),

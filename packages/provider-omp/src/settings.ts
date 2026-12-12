@@ -41,6 +41,7 @@ export const OmpSettings = makeProviderSettingsSchema(
         title: "Trust project resources",
         description:
           "Load ambient project extensions. Off keeps discovery and sessions on --no-extensions.",
+        providerSettingsForm: { control: "switch" },
       }),
     ),
     approvalMode: OmpApprovalMode.pipe(
@@ -48,6 +49,14 @@ export const OmpSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Approval mode",
         description: "Native Oh My Pi approval mode when a thread is not supervised.",
+        providerSettingsForm: {
+          control: "select",
+          options: [
+            { value: "always-ask", label: "Always ask" },
+            { value: "write", label: "Write" },
+            { value: "yolo", label: "Yolo" },
+          ],
+        },
       }),
     ),
     launchArgs: TrimmedString.pipe(

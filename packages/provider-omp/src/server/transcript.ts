@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Containment compares resolved filesystem paths without an Effect Path service.
+// oxlint-disable effecttsgo/node-builtin-import -- Containment compares resolved filesystem paths without an Effect Path service.
 import * as NodePath from "node:path";
 
 import { isOmpRecord, ompString } from "./records.ts";

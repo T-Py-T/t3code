@@ -2,6 +2,7 @@
  * Failure and protocol-gap coverage for the Atomic migration.
  * The connection here substitutes transport only; it is not a recorded model turn.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CheckpointId,
@@ -65,10 +66,9 @@ const SESSION_ID = ProviderSessionId.make("provider-session-atomic-test");
 const HOME = "/home/atomic-test";
 
 const layer = Layer.mergeAll(
-  NodeServices.layer,
   IdAllocator.layer,
   TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
-);
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 const enabledSettings = Schema.decodeSync(AtomicSettings)({
   enabled: true,

@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// Native open flags and inode checks bind source reads to the validated file despite directory swaps.
+// oxlint-disable effecttsgo/node-builtin-import -- Native open flags and inode checks bind reads to the validated file despite directory swaps.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";

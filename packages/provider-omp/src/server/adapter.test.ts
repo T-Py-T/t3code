@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ChatImageAttachment,
@@ -78,8 +79,7 @@ const services = Layer.mergeAll(
       credentials: () => Effect.die("unused"),
     }),
   ),
-  NodeServices.layer,
-);
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 const unreadableImage = Schema.decodeSync(ChatImageAttachment)({
   type: "image",

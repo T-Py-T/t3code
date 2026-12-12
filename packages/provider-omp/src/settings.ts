@@ -51,11 +51,13 @@ export const OmpSettings = makeProviderSettingsSchema(
         description: "Native Oh My Pi approval mode when a thread is not supervised.",
         providerSettingsForm: {
           control: "select",
+          // The form clears its first option, so it must match the native default.
           options: [
-            { value: "always-ask", label: "Always ask" },
             { value: "write", label: "Write" },
+            { value: "always-ask", label: "Always ask" },
             { value: "yolo", label: "Yolo" },
           ],
+          clearWhenEmpty: "omit",
         },
       }),
     ),

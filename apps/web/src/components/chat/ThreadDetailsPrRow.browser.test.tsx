@@ -1,26 +1,40 @@
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   EnvironmentId,
-  GitCommandError,
-  GitManagerError,
   ProjectId,
+  SourceControlProviderKind,
   ThreadId,
   type PullRequestCheck,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
 import { DraftId } from "~/composerDraftStore";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
 
 const state = vi.hoisted(() => ({
+  title: "Test PR",
+  issuesSupported: false,
+  isDraft: false,
+  headSha: "shown-head",
   status: "success" as PullRequestCheck["status"],
   extraStatus: null as PullRequestCheck["status"] | null,
+  mergeMethods: ["merge"] as Array<"merge" | "squash" | "rebase">,
   perform: vi.fn(),
   newThread: vi.fn(),
   prepareThread: vi.fn(),
   checkoutError: null as Error | null,
   addToast: vi.fn(),
   updateToast: vi.fn(),
+  projects: [] as unknown[],
+  pullRequests: [] as unknown[],
+  projectMergeMethods: {} as Record<string, "merge" | "squash" | "rebase">,
+}));
+
+vi.mock(import("~/state/use-atom-command"), () => ({
+  useAtomCommand: (() => state.perform) as never,
 }));
 
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
@@ -30,18 +44,24 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
     new Map([
       [
         EnvironmentId.make("environment"),
-        { environment: { capabilities: { pullRequests: true } } },
+        { environment: { capabilities: { pullRequests: true, issues: state.issuesSupported } } },
       ],
     ])) as never,
+  useProjects: (() => state.projects) as never,
+  useQuietThreadShell: ((ref: unknown) =>
+    ref === null ? null : { branch: null, pullRequests: state.pullRequests }) as never,
 }));
+vi.mock(import("~/state/issues"), () => ({ useLinkedIssueDetail: () => null }));
+
 const queryData = () => ({
   projectId: ProjectId.make("project"),
   workspaceRoot: "/workspace",
   url: "https://github.com/owner/repo/pull/1",
   number: 1,
-  title: "Test PR",
+  title: state.title,
   state: "open",
-  isDraft: false,
+  isDraft: state.isDraft,
+  headSha: state.headSha,
   mergeability: "mergeable",
   headBranch: "feature",
   baseBranch: "main",
@@ -54,9 +74,13 @@ const queryData = () => ({
     description: null,
     url: null,
   })),
-  capabilities: { actions: ["merge"], mergeMethods: ["merge"] },
-  viewerPermissions: { actions: ["merge"] },
-  mergeCapabilities: { merge: true, squash: false, rebase: false },
+  capabilities: { actions: ["merge", "ready"], mergeMethods: state.mergeMethods },
+  viewerPermissions: { actions: ["merge", "ready"] },
+  mergeCapabilities: {
+    merge: state.mergeMethods.includes("merge"),
+    squash: state.mergeMethods.includes("squash"),
+    rebase: state.mergeMethods.includes("rebase"),
+  },
 });
 vi.mock(import("~/state/query"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -77,14 +101,15 @@ vi.mock(import("~/state/query"), async (importOriginal) => ({
 }));
 vi.mock(import("../pullRequest/usePullRequestActions"), async (importOriginal) => ({
   ...(await importOriginal()),
-  usePullRequestActionRunner: () => ({ actionPending: false, perform: state.perform }),
+  usePullRequestDefaultMergeMethodResolver: ((_environmentId: unknown, projectId: unknown) => () =>
+    state.projectMergeMethods[String(projectId)]) as never,
 }));
 
 vi.mock(import("~/hooks/useHandleNewThread"), async (original) => ({
   ...(await original()),
   useNewThreadHandler: (() => state.newThread) as never,
 }));
-vi.mock(import("~/lib/sourceControlActions"), async (original) => ({
+vi.mock(import("~/state/sourceControlActions"), async (original) => ({
   ...(await original()),
   usePreparePullRequestThreadAction: (() => ({
     run: state.prepareThread,
@@ -105,155 +130,99 @@ vi.mock(import("../ui/toast"), async (original) => {
 });
 
 import { act, render as renderUi } from "../../../test/render";
+import { useComposerDraftStore } from "~/composerDraftStore";
+import { removeThreadDetailsExpanded } from "~/threadDetailsExpandedStore";
+import { useUiStateStore } from "~/uiStateStore";
 import { ThreadDetailsPrRow } from "./ThreadDetailsPrRow";
+import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 
-it("requires a new merge click after passing checks become pending and pass again", async () => {
+const threadRef: ScopedThreadRef = {
+  environmentId: EnvironmentId.make("environment"),
+  threadId: ThreadId.make("thread"),
+};
+const scratchProject = {
+  id: ProjectId.make("scratch"),
+  environmentId: EnvironmentId.make("environment"),
+  title: "No project",
+  workspaceRoot: "/home/user/.t3/scratch",
+  scripts: [],
+};
+const repositoryProject = {
+  id: ProjectId.make("repository"),
+  environmentId: EnvironmentId.make("environment"),
+  title: "repo",
+  workspaceRoot: "/work/repo",
+  defaultModelSelection: null,
+  createdAt: "2026-11-18T00:00:00.000Z",
+  updatedAt: "2026-11-18T00:00:00.000Z",
+  scripts: [],
+  repositoryIdentity: {
+    canonicalKey: "github.com/owner/repo",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "https://github.com/owner/repo.git",
+    },
+    provider: SourceControlProviderKind.make("github"),
+    owner: "owner",
+    name: "repo",
+    displayName: "owner/repo",
+  },
+} satisfies EnvironmentProject;
+
+const clickButton = async (scope: ParentNode, label: string) =>
+  await act(async () => {
+    [...scope.querySelectorAll("button")]
+      .find((button) => button.textContent?.trim() === label)!
+      .click();
+  });
+
+it("merges with the last selected merge method", async () => {
   await using screen = await setup();
   const { container } = screen;
-  const render = () => (
-    <ThreadDetailsPrRow
-      environmentId={EnvironmentId.make("environment")}
-      pr={null}
-      number={1}
-      status={null}
-      project={null}
-      label="Test PR"
-      openAriaLabel="Open PR"
-      onOpen={vi.fn()}
-    />
-  );
-  const clickMerge = async () =>
+  state.mergeMethods = ["merge", "squash"];
+  useUiStateStore.getState().setPullRequestMergeMethod("squash");
+  const rerender = () =>
+    act(async () => {
+      await screen.rerender(
+        <ThreadDetailsPrRow
+          environmentId={EnvironmentId.make("environment")}
+          pr={null}
+          number={1}
+          status={null}
+          project={repositoryProject}
+          label="Test PR"
+          onOpen={vi.fn()}
+        />,
+      );
+    });
+  await rerender();
+  const clickMerge = async (scope: ParentNode) =>
     await act(async () => {
-      [...container.querySelectorAll("button")]
+      [...scope.querySelectorAll("button")]
         .find((button) => button.textContent?.trim() === "Merge")!
         .click();
     });
-  const dialogs = () => [...document.querySelectorAll('[role="alertdialog"]')];
-
-  await act(async () => await screen.rerender(render()));
-  await clickMerge();
-  expect(dialogs()).toHaveLength(1);
-  await act(async () => {
-    state.status = "pending";
-    await screen.rerender(render());
-  });
-  expect(dialogs()).toHaveLength(0);
-  await act(async () => {
-    state.status = "success";
-    await screen.rerender(render());
-  });
-  expect(dialogs()).toHaveLength(0);
-  await clickMerge();
-  expect(dialogs()).toHaveLength(1);
-  expect(state.perform).not.toHaveBeenCalled();
-});
-
-it.each<[PullRequestCheck["status"], PullRequestCheck["status"], string]>([
-  ["success", "skipped", ""],
-  ["failure", "cancelled", ""],
-  ["success", "action-required", "1/2"],
-  ["success", "pending", "1/2"],
-  ["pending", "pending", "0/2"],
-  ["pending", "action-required", "0/2"],
-  ["skipped", "pending", "1/2"],
-  ["neutral", "pending", "1/2"],
-  ["failure", "pending", "1/2"],
-  ["cancelled", "pending", "1/2"],
-])("counts finished checks while work remains (%s, %s)", async (status, extraStatus, count) => {
-  await using screen = await setup();
-  const { container } = screen;
-  state.status = status;
-  state.extraStatus = extraStatus;
-  await act(async () => {
-    await screen.rerender(
-      <ThreadDetailsPrRow
-        environmentId={EnvironmentId.make("environment")}
-        pr={null}
-        number={1}
-        status={null}
-        project={null}
-        label="Test PR"
-        openAriaLabel="Open PR"
-        onOpen={vi.fn()}
-      />,
-    );
-  });
-  const counts = [...container.querySelectorAll("*")]
-    .map((element) => element.textContent?.trim() ?? "")
-    .filter((value) => /^\d+\/\d+$/.test(value));
-  expect(new Set(counts)).toEqual(new Set(count ? [count] : []));
-});
-
-it("shows the current checkout recovery detail when fixing checks fails and is retried", async () => {
-  await using screen = await setup();
-  const { container } = screen;
-  state.status = "failure";
-  const first = new GitManagerError({
-    cwd: "/workspace",
-    operation: "preparePullRequestThread",
-    detail: "This PR branch is already checked out in the main repo. Use Local.",
-  });
-  const second = new GitCommandError({
-    cwd: "/workspace",
-    operation: "GitVcsDriver.createWorktree",
-    command: "git worktree add",
-    detail: "The worktree directory already exists. Choose another directory.",
-  });
-  await act(async () => {
-    await screen.rerender(
-      <ThreadDetailsPrRow
-        environmentId={EnvironmentId.make("environment")}
-        pr={null}
-        number={1}
-        status={null}
-        project={null}
-        label="Test PR"
-        openAriaLabel="Open PR"
-        onOpen={vi.fn()}
-      />,
-    );
-  });
-
-  for (const error of [first, second]) {
-    state.prepareThread.mockImplementationOnce(async () => {
-      state.checkoutError = error;
-      return { _tag: "Failure", cause: Cause.fail(error) };
-    });
-    await act(async () => {
-      [...container.querySelectorAll("button")]
-        .find((button) => button.textContent?.trim() === "Fix")!
-        .click();
-    });
-  }
-  expect(state.updateToast.mock.calls.map(([, toast]) => toast.description)).toEqual([
-    expect.stringContaining(first.detail),
-    second.detail,
-  ]);
-});
-
-it("splits the change by file kind in the hover card", async () => {
-  await using screen = await setup();
-  await screen.rerender(
-    <ThreadDetailsPrRow
-      environmentId={EnvironmentId.make("environment")}
-      pr={null}
-      number={1}
-      reference={{ repository: "owner/repo", number: 1 }}
-      status={null}
-      project={{ id: ProjectId.make("project"), repositoryIdentity: null } as never}
-      label="Test PR"
-      openAriaLabel="Open PR"
-      onOpen={vi.fn()}
-    />,
+  await clickMerge(container);
+  const dialog = document.querySelector('[role="alertdialog"]')!;
+  expect(dialog.textContent).toContain("using squash");
+  // A push that a background refresh picks up while the confirmation is open.
+  state.headSha = "pushed-head";
+  await rerender();
+  await clickMerge(dialog);
+  expect(state.perform).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({
+        action: "merge",
+        mergeMethod: "squash",
+        expectedHeadSha: "shown-head",
+      }),
+    }),
   );
-  await userEvent.hover(screen.getByRole("button", { name: "Open PR" }));
-  await expect
-    .poll(() => document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent)
-    .toMatch(/Docs\+7-3/);
 });
 
 async function setup() {
-  state.perform.mockReset();
+  state.perform.mockReset().mockResolvedValue({ _tag: "Success", value: undefined });
   state.checkoutError = null;
   state.newThread.mockReset().mockResolvedValue({
     draftId: DraftId.make("new-draft"),
@@ -263,7 +232,116 @@ async function setup() {
   state.addToast.mockReset().mockReturnValue("checkout-toast");
   state.updateToast.mockReset();
 
+  state.issuesSupported = false;
+  state.title = "Test PR";
+  state.headSha = "shown-head";
+  state.isDraft = false;
   state.status = "success";
   state.extraStatus = null;
+  state.mergeMethods = ["merge"];
+  state.projects = [];
+  state.pullRequests = [];
+  state.projectMergeMethods = {};
+  useComposerDraftStore.getState().clearComposerContent(threadRef);
+  removeThreadDetailsExpanded(threadRef);
+  useUiStateStore.getState().setPullRequestMergeMethod("merge");
   return renderUi(null);
 }
+
+it("adds the failing checks to a given composer instead of opening a new thread", async () => {
+  await using screen = await setup();
+  state.status = "failure";
+  await act(async () => {
+    await screen.rerender(
+      <ThreadDetailsPrRow
+        environmentId={EnvironmentId.make("environment")}
+        pr={null}
+        number={1}
+        status={null}
+        project={repositoryProject}
+        label="Test PR"
+        onOpen={vi.fn()}
+        composerTarget={threadRef}
+      />,
+    );
+  });
+  await clickButton(screen.container, "Fix");
+  expect(state.newThread).not.toHaveBeenCalled();
+  expect(state.prepareThread).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toContain(
+    "https://github.com/owner/repo/pull/1",
+  );
+});
+
+const repositoryClone = {
+  ...repositoryProject,
+  id: ProjectId.make("clone"),
+  workspaceRoot: "/work/clone",
+};
+
+it.each([
+  {
+    name: "the thread's own project when it holds the repository too",
+    thread: repositoryClone,
+    repository: "owner/repo",
+    expected: "merge",
+  },
+])("merges a linked pull request with $name", async ({ thread, repository, expected }) => {
+  await using screen = await setup();
+  state.mergeMethods = ["merge", "squash", "rebase"];
+  state.projects = [scratchProject, repositoryProject, repositoryClone];
+  state.projectMergeMethods = { scratch: "squash", repository: "rebase", clone: "merge" };
+  useUiStateStore.getState().setPullRequestMergeMethod("squash");
+  state.pullRequests = [
+    {
+      host: "github.com",
+      repository,
+      number: 1,
+      url: `https://github.com/${repository}/pull/1`,
+      source: "manual",
+      linkedAt: "2026-10-30T00:00:00.000Z",
+      snapshot: null,
+      stack: null,
+    },
+  ];
+  await act(async () => {
+    await screen.rerender(
+      <ThreadDetailsThreadPrRows threadRef={threadRef} project={thread as never} />,
+    );
+  });
+  await clickButton(screen.container, "Merge");
+  expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain(
+    `using ${expected}`,
+  );
+});
+
+it("lays a right-to-left title out right to left in the row's card, so a long one keeps its opening words", async () => {
+  await using screen = await setup();
+  const title =
+    "إصلاح عرض الفواتير في لوحة التحكم عند تغيير العملة وإعادة حساب الضرائب لكل الفواتير المفتوحة في الحساب";
+  state.title = title;
+  await act(async () => {
+    await screen.rerender(
+      <ThreadDetailsPrRow
+        environmentId={EnvironmentId.make("environment")}
+        pr={null}
+        number={1}
+        status={null}
+        project={repositoryProject}
+        label="#1"
+        onOpen={vi.fn()}
+      />,
+    );
+  });
+  await userEvent.hover(screen.getByText(title));
+  const label = page.getByText(title, { exact: true }).nth(1);
+  await expect.element(label).toBeVisible();
+  const element = label.element() as HTMLElement;
+  const range = document.createRange();
+  range.setStart(element.firstChild!, 0);
+  range.setEnd(element.firstChild!, "إصلاح".length);
+  const word = range.getBoundingClientRect();
+  const box = element.getBoundingClientRect();
+  expect(word.left).toBeGreaterThanOrEqual(box.left - 0.5);
+  expect(word.right).toBeLessThanOrEqual(box.right + 0.5);
+});

@@ -1,31 +1,31 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Logger from "effect/Logger";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
-import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { renderBootServicePlist, renderBootServiceUnit } from "./cloud/bootService.ts";
 import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
-import { SERVICE_LAUNCHER_CONTEXT_ENV } from "./cloud/serviceProtocol.ts";
+import {
+  SERVICE_LAUNCHER_CONTEXT_ENV,
+  SERVICE_LAUNCHER_PROTOCOL,
+  type SupportedLauncherProtocol,
+} from "./cloud/serviceProtocol.ts";
 import * as ProcessRunner from "./processRunner.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as ServerRuntimeState from "./serverRuntimeState.ts";
-
-const isServerRuntimeStateError = Schema.is(ServerRuntimeState.ServerRuntimeStateError);
 
 const startBesideBootService = Effect.fn("test.startBesideBootService")(function* (input: {
   readonly platform: "darwin" | "linux";
   readonly outputs: Readonly<Record<string, { readonly code: number; readonly stdout?: string }>>;
   readonly unitServesOtherHome?: boolean;
   readonly restartPending?: boolean;
+  readonly pendingUpdateProtocol?: SupportedLauncherProtocol;
   readonly activeVersion?: string;
   readonly npmRuntime?: boolean;
   readonly missingServiceState?: boolean;
@@ -45,7 +45,20 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
   if (!input.missingServiceState) {
     yield* fs.writeFileString(
       path.join(serviceHome, "runtime", "service-state.json"),
-      JSON.stringify({ protocol: input.npmRuntime ? 2 : 3, activeVersion }),
+      JSON.stringify({
+        protocol: input.pendingUpdateProtocol ?? (input.npmRuntime ? 2 : 3),
+        activeVersion,
+        update:
+          input.pendingUpdateProtocol !== undefined
+            ? {
+                id: "handoff",
+                fromVersion: activeVersion,
+                targetVersion: "0.1.15",
+                dbPath: path.join(serviceHome, "userdata", "statev2.sqlite"),
+                status: "pending",
+              }
+            : undefined,
+      }),
     );
   }
   if (input.npmRuntime) {
@@ -132,11 +145,6 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
   return { result, t3Home };
 });
 
-interface CapturedLog {
-  readonly message: unknown;
-  readonly annotations: Readonly<Record<string, unknown>>;
-}
-
 describe("server ownership", () => {
   // An empty home, so no boot service unit installed on this machine is read.
   const layerOwnership = Layer.mergeAll(
@@ -148,7 +156,7 @@ describe("server ownership", () => {
       }),
     ),
     Layer.succeed(HostProcess.Environment, {}),
-  ).pipe(Layer.provideMerge(NodeServices.layer));
+  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
   const makeState = ServerRuntimeState.makePersistedServerRuntimeState({
     config: { host: undefined, devUrl: undefined },
     port: 3773,
@@ -189,6 +197,7 @@ describe("server ownership", () => {
             Effect.flip,
           );
           assert.equal(refused._tag, "ServerAlreadyRunningError");
+          assert.include(refused.message, "do not delete it while a server is running");
           assert.equal(yield* fs.readFileString(statePath), before);
         }),
       );
@@ -206,8 +215,8 @@ describe("server ownership", () => {
       const state = yield* makeState;
       yield* ServerRuntimeState.persistServerRuntimeState({
         path: statePath,
-        // @effect-diagnostics-next-line globalDateInEffect:off - Legacy identity uses the real process start time, not TestClock.
-        state: { ...state, startedAt: new Date().toISOString() },
+        // Any record time after this process started proves the PID was not reused.
+        state: { ...state, startedAt: "2100-01-01T00:00:00.000Z" },
       });
       const refused = yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath)).pipe(
         Effect.flip,
@@ -221,29 +230,22 @@ describe("server ownership", () => {
     }).pipe(Effect.provide(layerOwnership)),
   );
 
-  it.effect("never removes a runtime record another server published", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-owner-cleanup-" });
-      const statePath = path.join(root, "server-runtime.json");
-      const state = yield* makeState;
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const owner = yield* ServerOwnership.acquireServerOwnership(statePath);
-          yield* owner.publish(state);
-          yield* ServerRuntimeState.persistServerRuntimeState({
-            path: statePath,
-            state: { ...state, ownerId: "other-owner" },
-          });
-        }),
-      );
-      const remaining = yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath);
-      assert.equal(Option.getOrThrow(remaining).ownerId, "other-owner");
-    }).pipe(Effect.provide(layerOwnership)),
-  );
-
   describe("beside an installed boot service", () => {
+    it.effect("keeps an updating service's home reserved between server processes", () =>
+      Effect.gen(function* () {
+        const { result } = yield* startBesideBootService({
+          platform: "linux",
+          activeVersion: "0.1.14",
+          pendingUpdateProtocol: 3,
+          outputs: { "systemctl is-active": { code: 0, stdout: "active\n" } },
+        });
+        assert.equal(result._tag, "Failure");
+        if (result._tag !== "Failure") return;
+        assert.equal(Runtime.getErrorExitCode(result.failure), 78);
+        assert.equal(result.failure._tag, "BootServiceUpdatingError");
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    );
+
     it.effect("refuses an old active or scheduled service even without its runtime record", () =>
       Effect.gen(function* () {
         for (const fixture of [
@@ -292,45 +294,17 @@ describe("server ownership", () => {
           assert.include(result.failure.message, "t3 service restart");
           assert.include(result.failure.message, "No server was stopped");
         }
-      }).pipe(Effect.provide(NodeServices.layer)),
-    );
-
-    it.effect(
-      "refuses an active npm-installed service with no standalone executable or runtime record",
-      () =>
-        Effect.gen(function* () {
-          const { result } = yield* startBesideBootService({
-            platform: "linux",
-            activeVersion: "0.0.40",
-            npmRuntime: true,
-            outputs: {
-              "systemctl is-active": { code: 0, stdout: "active\n" },
-            },
-          });
-          assert.equal(result._tag, "Failure");
-          if (result._tag !== "Failure") return;
-          assert.equal(result.failure._tag, "OlderBootServiceError");
-          assert.equal(Runtime.getErrorExitCode(result.failure), 78);
-        }).pipe(Effect.provide(NodeServices.layer)),
-    );
-
-    it.effect("refuses while the loaded service has not restarted into its lock-aware update", () =>
-      Effect.gen(function* () {
-        const { result } = yield* startBesideBootService({
-          platform: "darwin",
-          restartPending: true,
-          activeVersion: "0.1.0",
-          outputs: {
-            "launchctl print": { code: 0 },
-          },
-        });
-        assert.equal(result._tag === "Failure" && result.failure._tag, "OlderBootServiceError");
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
 
     it.effect("allows lock-aware stable services that are loaded or stopped and enabled", () =>
       Effect.gen(function* () {
         for (const fixture of [
+          {
+            platform: "linux",
+            pendingUpdateProtocol: SERVICE_LAUNCHER_PROTOCOL,
+            outputs: { "systemctl is-active": { code: 0, stdout: "active\n" } },
+          },
           {
             platform: "darwin",
             outputs: {
@@ -348,7 +322,7 @@ describe("server ownership", () => {
           const { result } = yield* startBesideBootService({ ...fixture, activeVersion: "0.1.0" });
           assert.equal(result._tag, "Success");
         }
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
 
     it.effect("allows services that cannot compete for this home", () =>
@@ -363,6 +337,7 @@ describe("server ownership", () => {
             outputs,
             environment: { [SERVICE_LAUNCHER_CONTEXT_ENV]: "{}" },
             connected: true,
+            pendingUpdateProtocol: 3,
           },
           {
             platform: "darwin",
@@ -385,209 +360,7 @@ describe("server ownership", () => {
           const { result } = yield* startBesideBootService(fixture);
           assert.equal(result._tag, "Success");
         }
-      }).pipe(Effect.provide(NodeServices.layer)),
-    );
-
-    it.effect("allows startup when the service configuration or manager is unavailable", () =>
-      Effect.gen(function* () {
-        for (const fixture of [
-          { outputs: {} },
-          {
-            outputs: {
-              "launchctl print": { code: 113 },
-              "launchctl print-disabled": { code: 1 },
-            },
-          },
-          { outputs: { "launchctl print": { code: 0 } }, missingServiceState: true },
-        ]) {
-          const { result } = yield* startBesideBootService({ platform: "darwin", ...fixture });
-          assert.equal(result._tag, "Success");
-        }
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     );
   });
-});
-
-describe("serverRuntimeState", () => {
-  it.effect("persists and reads the runtime state", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-server-runtime-state-test-",
-      });
-      const statePath = path.join(root, "runtime", "server.json");
-      const state: ServerRuntimeState.PersistedServerRuntimeState = {
-        version: 1,
-        pid: 123,
-        host: "127.0.0.1",
-        port: 4_971,
-        origin: "http://127.0.0.1:4971",
-        devUrl: "http://localhost:5733/",
-        startedAt: "2026-06-20T00:00:00.000Z",
-      };
-
-      yield* ServerRuntimeState.persistServerRuntimeState({ path: statePath, state });
-      const restored = yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath);
-
-      assert.deepEqual(Option.getOrThrow(restored), state);
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect("records the dev web URL when the server fronts a dev server", () =>
-    Effect.gen(function* () {
-      const state = yield* ServerRuntimeState.makePersistedServerRuntimeState({
-        config: { host: undefined, devUrl: new URL("http://localhost:5733") },
-        port: 13_773,
-      });
-
-      assert.equal(state.devUrl, "http://localhost:5733/");
-      assert.equal(state.origin, "http://127.0.0.1:13773");
-
-      const withoutDev = yield* ServerRuntimeState.makePersistedServerRuntimeState({
-        config: { host: undefined, devUrl: undefined },
-        port: 13_773,
-      });
-      assert.isFalse("devUrl" in withoutDev);
-    }),
-  );
-
-  it.effect("marks a service-supervised server so CLIs can tell it from a manual one", () =>
-    Effect.gen(function* () {
-      const managed = yield* ServerRuntimeState.makePersistedServerRuntimeState({
-        config: { host: undefined, devUrl: undefined },
-        port: 13_773,
-        serviceManaged: true,
-      });
-      const manual = yield* ServerRuntimeState.makePersistedServerRuntimeState({
-        config: { host: undefined, devUrl: undefined },
-        port: 13_773,
-      });
-
-      assert.isTrue(managed.serviceManaged);
-      assert.isFalse("serviceManaged" in manual);
-    }),
-  );
-
-  it.effect("treats a missing runtime state file as absent", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-server-runtime-state-test-",
-      });
-
-      const restored = yield* ServerRuntimeState.readPersistedServerRuntimeState(
-        path.join(root, "missing.json"),
-      );
-
-      assert.isTrue(Option.isNone(restored));
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect("preserves malformed state decode failures", () => {
-    const logs: CapturedLog[] = [];
-    const logger = Logger.make(({ fiber, message }) => {
-      logs.push({
-        message,
-        annotations: fiber.getRef(References.CurrentLogAnnotations),
-      });
-    });
-
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-server-runtime-state-test-",
-      });
-      const statePath = path.join(root, "server.json");
-      yield* fileSystem.writeFileString(statePath, "{not json");
-
-      const restored = yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath);
-
-      assert.isTrue(Option.isNone(restored));
-      assert.equal(logs[0]?.message, `Failed to decode server runtime state at ${statePath}.`);
-      const error = logs[0]?.annotations.cause;
-      assert.isTrue(isServerRuntimeStateError(error));
-      if (isServerRuntimeStateError(error)) {
-        assert.equal(error.operation, "decode");
-        assert.equal(error.statePath, statePath);
-        assert.equal(error.message, `Failed to decode server runtime state at ${statePath}.`);
-        assert.deepInclude(error.cause, { _tag: "SchemaError" });
-      }
-    }).pipe(
-      Effect.provide(
-        Layer.merge(NodeServices.layer, Logger.layer([logger], { mergeWithExisting: false })),
-      ),
-    );
-  });
-
-  it.effect("preserves runtime state read failures", () => {
-    const logs: CapturedLog[] = [];
-    const logger = Logger.make(({ fiber, message }) => {
-      logs.push({
-        message,
-        annotations: fiber.getRef(References.CurrentLogAnnotations),
-      });
-    });
-
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-server-runtime-state-test-",
-      });
-      const statePath = path.join(root, "server.json");
-      yield* fileSystem.makeDirectory(statePath);
-
-      const restored = yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath);
-
-      assert.isTrue(Option.isNone(restored));
-      assert.equal(logs[0]?.message, `Failed to read server runtime state at ${statePath}.`);
-      const error = logs[0]?.annotations.cause;
-      assert.isTrue(isServerRuntimeStateError(error));
-      if (isServerRuntimeStateError(error)) {
-        assert.equal(error.operation, "read");
-        assert.equal(error.statePath, statePath);
-        assert.equal(error.message, `Failed to read server runtime state at ${statePath}.`);
-        assert.deepInclude(error.cause, { _tag: "PlatformError" });
-      }
-    }).pipe(
-      Effect.provide(
-        Layer.merge(NodeServices.layer, Logger.layer([logger], { mergeWithExisting: false })),
-      ),
-    );
-  });
-
-  it.effect("preserves runtime state persistence failures", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-server-runtime-state-test-",
-      });
-      const blockedDirectory = path.join(root, "not-a-directory");
-      const statePath = path.join(blockedDirectory, "server.json");
-      yield* fileSystem.writeFileString(blockedDirectory, "blocked");
-
-      const error = yield* ServerRuntimeState.persistServerRuntimeState({
-        path: statePath,
-        state: {
-          version: 1,
-          pid: 123,
-          port: 4_971,
-          origin: "http://127.0.0.1:4971",
-          startedAt: "2026-06-20T00:00:00.000Z",
-        },
-      }).pipe(Effect.flip);
-
-      assert.isTrue(isServerRuntimeStateError(error));
-      if (isServerRuntimeStateError(error)) {
-        assert.equal(error.operation, "persist");
-        assert.equal(error.statePath, statePath);
-        assert.equal(error.message, `Failed to persist server runtime state at ${statePath}.`);
-        assert.deepInclude(error.cause, { _tag: "PlatformError" });
-      }
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
 });

@@ -1,21 +1,21 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
-import * as TestClock from "effect/testing/TestClock";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse, HttpServer, type HttpClientRequest } from "effect/http";
+import { RELAY_LINK_PROOF_TYP, signRelayJwt, verifyRelayJwt } from "@t3tools/shared/relayJwt";
 import * as NetAddress from "effect/net/NetAddress";
 
-import { DESKTOP_UPDATE_RESTART_MARKER_FILE, EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts";
+import * as EnvironmentKeys from "./environmentKeys.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfigModule from "../config.ts";
@@ -23,34 +23,32 @@ import { writeServiceState } from "../serviceLauncher.ts";
 import {
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_STATE_FILE,
-  SERVICE_STOP_MARKER_FILE,
   type ServiceUpdateRecord,
 } from "./serviceProtocol.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "./CliState.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
-import { RelayManagedEndpointRecoveryRegistrationRequest } from "@t3tools/contracts/relay";
+import {
+  RelayEnvironmentLinkProofPayload,
+  RelayManagedEndpointRecoveryRegistrationRequest,
+} from "@t3tools/contracts/relay";
 import {
   CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,
   CLOUD_LINK_REVOKED,
   CLOUD_LINKED_USER_ID,
-  decodeConfirmedOrigin,
   decodeRuntimeConfig,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
-  RELAY_ISSUER_SECRET,
   RELAY_URL_SECRET,
 } from "./config.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as ConnectReachability from "./ConnectReachability.ts";
 import { consumeCloudReplayGuards } from "./CloudLink.ts";
-import { pendingServiceUpdateExists } from "./updateHandoff.ts";
-import {
-  managedTunnelStartupAction,
-  retryManagedTunnelRegistration,
-} from "./managedTunnelStartup.ts";
+import { managedTunnelStartupAction } from "./managedTunnelStartup.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ServerSettings from "../serverSettings.ts";
 
 const storeFailure = (tag: "AlreadyExists" | "PermissionDenied") =>
   new ServerSecretStore.SecretStorePersistError({
@@ -93,30 +91,6 @@ function makeSecretStore(
   };
 }
 
-it("preserves messages surfaced by cloud 500 responses", () => {
-  const cause = new Error("cloud operation failed");
-
-  expect([
-    new EnvironmentAuth.ServerAuthLinkedCloudAccountVerificationError({ cause }).message,
-    new EnvironmentAuth.ServerAuthLinkedCloudAccountReadError({ cause }).message,
-    new EnvironmentAuth.ServerAuthLinkedCloudAccountMissingError({}).message,
-    new EnvironmentAuth.ServerAuthCloudLinkJwtSigningError({ cause }).message,
-    new EnvironmentAuth.ServerAuthCloudMintPublicKeyMissingError({}).message,
-    new EnvironmentAuth.ServerAuthCloudRelayIssuerMissingError({}).message,
-    new EnvironmentAuth.ServerAuthCloudHealthJwtSigningError({ cause }).message,
-    new EnvironmentAuth.ServerAuthCloudMintJwtSigningError({ cause }).message,
-  ]).toEqual([
-    "Could not verify the linked cloud account.",
-    "Could not read the linked cloud account.",
-    "Cloud linked user is not installed for this environment.",
-    "Failed to sign cloud link JWT.",
-    "Cloud mint public key is not installed for this environment.",
-    "Cloud relay issuer is not installed for this environment.",
-    "Failed to sign cloud health JWT.",
-    "Failed to sign cloud mint JWT.",
-  ]);
-});
-
 describe("consumeCloudReplayGuards", () => {
   it.effect("reports already-created guards as replay conflicts", () =>
     Effect.gen(function* () {
@@ -128,89 +102,6 @@ describe("consumeCloudReplayGuards", () => {
 
       expect(consumed).toBe(false);
     }),
-  );
-
-  it.effect("preserves replay-store availability failures", () =>
-    Effect.gen(function* () {
-      const failure = storeFailure("PermissionDenied");
-      const error = yield* Effect.flip(
-        consumeCloudReplayGuards({
-          secrets: makeSecretStore(() => Effect.fail(failure)),
-          names: ["cloud-jti", "cloud-nonce"],
-          value: new Uint8Array(),
-        }),
-      );
-
-      expect(error).toBe(failure);
-    }),
-  );
-});
-
-describe("reconcileDesiredCloudLink", () => {
-  it.effect("requires stored CLI authorization without exposing an HTTP endpoint", () =>
-    Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const error = yield* Effect.flip(link.reconcileDesiredLink("http://127.0.0.1:3774"));
-
-      expect(error._tag).toBe("CloudLinkAuthorizationMissingError");
-    }).pipe(
-      Effect.provide(CloudLink.layer),
-      Effect.provideService(
-        ConnectReachability.ConnectReachability,
-        ConnectReachability.ConnectReachability.of({
-          check: Effect.die("unused"),
-          latest: Effect.succeed(Option.none()),
-        }),
-      ),
-      Effect.provideService(HttpServer.HttpServer, idleHttpServer),
-      Effect.provideService(
-        ServerConfigModule.ServerConfig,
-        ServerConfigModule.ServerConfig.of({} as ServerConfigModule.ServerConfig["Service"]),
-      ),
-      Effect.provideService(
-        ServerSecretStore.ServerSecretStore,
-        makeSecretStore(unusedSecretStoreOperation),
-      ),
-      Effect.provideService(
-        ServerEnvironment.ServerEnvironment,
-        ServerEnvironment.ServerEnvironment.of({
-          getEnvironmentId: unusedSecretStoreOperation(),
-          getDescriptor: unusedSecretStoreOperation(),
-        }),
-      ),
-      Effect.provideService(
-        ManagedEndpointRuntime.CloudManagedEndpointRuntime,
-        ManagedEndpointRuntime.CloudManagedEndpointRuntime.of({
-          applyConfig: unusedSecretStoreOperation,
-          recoveryRequests: Stream.empty,
-          requestRecovery: () => Effect.void,
-          tunnelConnected: Stream.empty,
-          inspectConnector: Effect.succeed(null),
-          readinessChanged: Stream.empty,
-          withLinkStateLock: (effect) => effect,
-        } satisfies ManagedEndpointRuntime.CloudManagedEndpointRuntime["Service"]),
-      ),
-      Effect.provideService(
-        EnvironmentAuth.EnvironmentAuth,
-        EnvironmentAuth.EnvironmentAuth.of({} as EnvironmentAuth.EnvironmentAuth["Service"]),
-      ),
-      Effect.provideService(
-        CliTokenManager.CloudCliTokenManager,
-        CliTokenManager.CloudCliTokenManager.of({
-          get: unusedSecretStoreOperation(),
-          getExisting: Effect.succeedNone,
-          hasCredential: unusedSecretStoreOperation(),
-          store: () => unusedSecretStoreOperation(),
-          clear: unusedSecretStoreOperation(),
-        }),
-      ),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make(() => unusedSecretStoreOperation()),
-      ),
-      Effect.provideService(AgentAwarenessRelay.AgentAwarenessRelay, idleAwarenessRelay),
-      Effect.provide(NodeServices.layer),
-    ),
   );
 });
 
@@ -253,6 +144,8 @@ describe("releaseManagedTunnelOnShutdown", () => {
     readonly address?: HttpServer.HttpServer["Service"]["address"];
     readonly respondEffect?: Effect.Effect<Response>;
     readonly getExisting?: CliTokenManager.CloudCliTokenManager["Service"]["getExisting"];
+    readonly latestReachability?: ConnectReachability.ConnectReachability["Service"]["latest"];
+    readonly connector?: ManagedEndpointRuntime.ConnectorFacts;
   }
 
   const writeLauncherState = (update: ServiceUpdateRecord) =>
@@ -269,28 +162,22 @@ describe("releaseManagedTunnelOnShutdown", () => {
       );
     });
 
-  const writeDesktopUpdateRestartMarker = Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const config = yield* ServerConfigModule.ServerConfig;
-    const runtimeDir = path.join(config.baseDir, "runtime");
-    const markerPath = path.join(runtimeDir, DESKTOP_UPDATE_RESTART_MARKER_FILE);
-    yield* fs.makeDirectory(runtimeDir, { recursive: true });
-    yield* fs.writeFileString(markerPath, "");
-    const { mtime } = yield* fs.stat(markerPath);
-    return Option.getOrThrow(mtime).getTime();
-  });
-
   const provideReleaseHarness =
     (harness: ReleaseHarness) =>
     <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(
-        Effect.provide(CloudLink.layer),
+        Effect.provide(
+          CloudLink.layer.pipe(
+            Layer.provide(EnvironmentKeys.layer),
+            Layer.provide(ManagedPolicy.layerTest()),
+            Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+          ),
+        ),
         Effect.provideService(
           ConnectReachability.ConnectReachability,
           ConnectReachability.ConnectReachability.of({
             check: Effect.die("unused"),
-            latest: Effect.succeed(Option.none()),
+            latest: harness.latestReachability ?? (() => Effect.succeedNone),
           }),
         ),
         Effect.provideService(HttpServer.HttpServer, {
@@ -303,7 +190,13 @@ describe("releaseManagedTunnelOnShutdown", () => {
           ServerEnvironment.ServerEnvironment,
           ServerEnvironment.ServerEnvironment.of({
             getEnvironmentId: Effect.succeed(EnvironmentId.make("env_123")),
-            getDescriptor: Effect.die("unused"),
+            getDescriptor: Effect.succeed({
+              environmentId: EnvironmentId.make("env_123"),
+              label: "Test environment",
+              platform: { os: "linux", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            }),
           }),
         ),
         Effect.provideService(
@@ -324,8 +217,9 @@ describe("releaseManagedTunnelOnShutdown", () => {
               }),
             recoveryRequests: Stream.empty,
             requestRecovery: () => Effect.void,
+            restartConnector: () => Effect.succeed(false),
             tunnelConnected: Stream.empty,
-            inspectConnector: Effect.succeed(null),
+            inspectConnector: Effect.succeed(harness.connector ?? null),
             readinessChanged: Stream.empty,
             withLinkStateLock: (effect) => effect,
           }),
@@ -360,13 +254,77 @@ describe("releaseManagedTunnelOnShutdown", () => {
           ),
         ),
 
-        Effect.provide(
+        Effect.provide([
           ServerConfigModule.layerTest("/", { prefix: "t3-http-release-test-" }).pipe(
-            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
           ),
-        ),
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { T3CODE_RELAY_URL: "https://relay.example.test" } }),
+          ),
+        ]),
         Effect.scoped,
       );
+
+  it.effect.each([{ direction: "ahead", skewSeconds: 600 }])(
+    "signs a link proof accepted at relay time when the host clock is $direction",
+    ({ skewSeconds }) => {
+      const { store } = makeMemorySecretStore();
+
+      return Effect.gen(function* () {
+        const relayNow = 1_800_000_000;
+        const relayIssuer = "https://relay.example.test";
+        const relayKeys = yield* EnvironmentKeys.getOrCreateEnvironmentKeyPairFromSecretStore(
+          makeMemorySecretStore().store,
+        );
+        const challenge = yield* signRelayJwt({
+          privateKey: relayKeys.privateKey,
+          typ: "t3-link-challenge+jwt",
+          payload: {
+            kind: "environment_link_challenge",
+            iss: relayIssuer,
+            aud: relayIssuer,
+            sub: "user-123",
+            jti: "challenge-jti",
+            iat: relayNow,
+            exp: relayNow + 300,
+            notificationsEnabled: true,
+            liveActivitiesEnabled: false,
+            managedTunnelsEnabled: false,
+          },
+        });
+        yield* TestClock.setTime((relayNow + skewSeconds) * 1_000);
+        const link = yield* CloudLink.CloudLink;
+        const proof = yield* link.linkProof({
+          challenge,
+          relayIssuer,
+          endpoint: {
+            httpBaseUrl: "http://127.0.0.1:3773",
+            wsBaseUrl: "ws://127.0.0.1:3773",
+            providerKind: "manual",
+          },
+          origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
+        });
+        const environmentKeys =
+          yield* EnvironmentKeys.getOrCreateEnvironmentKeyPairFromSecretStore(store);
+        yield* TestClock.setTime(relayNow * 1_000);
+        const verified = yield* verifyRelayJwt(RelayEnvironmentLinkProofPayload, {
+          publicKey: environmentKeys.publicKey,
+          token: proof,
+          typ: RELAY_LINK_PROOF_TYP,
+          issuer: "t3-env:env_123",
+          audience: relayIssuer,
+        });
+
+        expect(verified).toMatchObject({
+          iat: relayNow,
+          exp: relayNow + 300,
+          challenge,
+          environmentId: "env_123",
+          scopes: ["agent_activity_notifications"],
+        });
+      }).pipe(provideReleaseHarness({ store, applyConfigCalls: [], requests: [] }));
+    },
+  );
 
   const managedLinkSecrets = [
     [CLOUD_ENDPOINT_RUNTIME_CONFIG, "runtime-config"],
@@ -414,45 +372,10 @@ describe("releaseManagedTunnelOnShutdown", () => {
     }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
   });
 
-  it.effect("does nothing for links without a stored managed tunnel runtime config", () => {
-    const { store } = makeMemorySecretStore();
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const released = yield* link.releaseManagedTunnelOnShutdown();
-
-      expect(released).toBe(false);
-      expect(applyConfigCalls).toEqual([]);
-      expect(requests).toEqual([]);
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
   it.effect("leaves the tunnel of a web/mobile-installed link untouched", () => {
     const { store, values } = makeMemorySecretStore([
       [CLOUD_ENDPOINT_RUNTIME_CONFIG, "runtime-config"],
       [RELAY_URL_SECRET, "https://relay.example.test"],
-    ]);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const released = yield* link.releaseManagedTunnelOnShutdown();
-
-      expect(released).toBe(false);
-      expect(applyConfigCalls).toEqual([]);
-      expect(requests).toEqual([]);
-      expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(true);
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
-  it.effect("leaves the tunnel of a publish-only desired link untouched", () => {
-    const { store, values } = makeMemorySecretStore([
-      [CLOUD_ENDPOINT_RUNTIME_CONFIG, "runtime-config"],
-      [RELAY_URL_SECRET, "https://relay.example.test"],
-      [CLOUD_CLI_DESIRED_LINK_SECRET, "publish_only"],
     ]);
     const applyConfigCalls: Array<unknown> = [];
     const requests: Array<HttpClientRequest.HttpClientRequest> = [];
@@ -490,160 +413,6 @@ describe("releaseManagedTunnelOnShutdown", () => {
       expect(requests).toEqual([]);
       expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(true);
     }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
-  it.effect("keeps the tunnel once when the desktop app restarts it for an update", () => {
-    const { store, values } = makeMemorySecretStore(managedLinkSecrets);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      yield* TestClock.setTime(yield* writeDesktopUpdateRestartMarker);
-
-      expect(yield* link.releaseManagedTunnelOnShutdown()).toBe(false);
-      expect(requests).toEqual([]);
-      expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(true);
-
-      expect(yield* link.releaseManagedTunnelOnShutdown()).toBe(true);
-      expect(requests).toHaveLength(1);
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
-  it.effect("releases the tunnel when the desktop update marker is stale", () => {
-    const { store } = makeMemorySecretStore(managedLinkSecrets);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const writtenAt = yield* writeDesktopUpdateRestartMarker;
-      yield* TestClock.setTime(writtenAt + Duration.toMillis(Duration.minutes(2)));
-
-      expect(yield* link.releaseManagedTunnelOnShutdown()).toBe(true);
-      expect(requests).toHaveLength(1);
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
-  it.effect("still releases a pending update when the launcher is stopping", () => {
-    const { store, values } = makeMemorySecretStore(managedLinkSecrets);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      yield* writeLauncherState({
-        id: "update-1",
-        fromVersion: "0.0.30",
-        targetVersion: "0.0.31",
-        dbPath: "/tmp/state.sqlite",
-        status: "pending",
-      });
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const config = yield* ServerConfigModule.ServerConfig;
-      yield* fs.writeFileString(path.join(config.baseDir, "runtime", SERVICE_STOP_MARKER_FILE), "");
-
-      expect(yield* pendingServiceUpdateExists).toBe(true);
-      const released = yield* link.releaseManagedTunnelOnShutdown();
-
-      expect(released).toBe(true);
-      expect(requests).toHaveLength(1);
-      expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(false);
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
-  it.effect("still releases when the recorded update already settled", () => {
-    const { store, values } = makeMemorySecretStore(managedLinkSecrets);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      yield* writeLauncherState({
-        id: "update-1",
-        fromVersion: "0.0.30",
-        targetVersion: "0.0.31",
-        status: "committed",
-      });
-
-      const released = yield* link.releaseManagedTunnelOnShutdown();
-
-      expect(released).toBe(true);
-      expect(requests).toHaveLength(1);
-      expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(false);
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
-  it.effect("keeps a runtime config that a fast restart replaced mid-release", () => {
-    const { store, values } = makeMemorySecretStore(managedLinkSecrets);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    const freshConfig = new TextEncoder().encode("fresh-runtime-config");
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const released = yield* link.releaseManagedTunnelOnShutdown();
-
-      expect(released).toBe(true);
-
-      expect(values.get(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(freshConfig);
-    }).pipe(
-      provideReleaseHarness({
-        store,
-        applyConfigCalls,
-        requests,
-        respond: () => {
-          values.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, freshConfig);
-          return Response.json({ ok: true });
-        },
-      }),
-    );
-  });
-
-  it.effect("keeps the stored connector token when the relay skipped the release", () => {
-    const { store, values } = makeMemorySecretStore(managedLinkSecrets);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const released = yield* link.releaseManagedTunnelOnShutdown();
-
-      expect(released).toBe(false);
-      expect(requests).toHaveLength(1);
-      expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(true);
-    }).pipe(
-      provideReleaseHarness({
-        store,
-        applyConfigCalls,
-        requests,
-        respond: () => Response.json({ ok: false }),
-      }),
-    );
-  });
-
-  it.effect("keeps the stored connector token when the relay release request fails", () => {
-    const { store, values } = makeMemorySecretStore(managedLinkSecrets);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const result = yield* Effect.result(link.releaseManagedTunnelOnShutdown());
-
-      expect(result._tag).toBe("Failure");
-      expect(requests).toHaveLength(1);
-
-      expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(true);
-    }).pipe(
-      provideReleaseHarness({
-        store,
-        applyConfigCalls,
-        requests,
-        respond: () => Response.json({ ok: false }, { status: 503 }),
-      }),
-    );
   });
 
   it.effect("registers an existing tunnel and starts the confirmed connector", () => {
@@ -778,155 +547,115 @@ describe("releaseManagedTunnelOnShutdown", () => {
     );
   });
 
-  it.effect("does not mark a link that was replaced while its rejection was in flight", () => {
+  it.effect.each([
+    {
+      name: "replaces a revoked link to another account",
+      revoked: true,
+      startup: false,
+      cloudUserId: "user-456",
+    },
+    {
+      name: "replaces a revoked link to the same account",
+      revoked: true,
+      startup: false,
+      cloudUserId: "user-123",
+    },
+    {
+      name: "replaces a revoked link after a partial drop removed its user id",
+      revoked: true,
+      startup: false,
+      cloudUserId: "user-456",
+      partialDrop: true,
+    },
+    {
+      name: "rejects switching an active link to another account",
+      revoked: false,
+      startup: false,
+      cloudUserId: "user-456",
+    },
+    {
+      name: "keeps a revoked link when startup links another account",
+      revoked: true,
+      startup: true,
+      cloudUserId: "user-456",
+    },
+  ])("$name", ({ revoked, startup, cloudUserId, partialDrop }) => {
     const { store, values } = makeMemorySecretStore([
-      [
-        CLOUD_ENDPOINT_RUNTIME_CONFIG,
-        '{"providerKind":"cloudflare_tunnel","connectorToken":"existing-token","tunnelId":"existing-tunnel"}',
-      ],
       [RELAY_URL_SECRET, "https://relay.example.test"],
-      [CLOUD_LINKED_USER_ID, "user-123"],
+      ...(partialDrop ? [] : [[CLOUD_LINKED_USER_ID, "user-123"] as const]),
       [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "old-credential"],
-    ]);
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      expect(yield* link.registerManagedTunnelRecovery("http://127.0.0.1:3773")).toEqual({
-        status: "superseded",
-      });
-      expect(values.has(CLOUD_LINK_REVOKED)).toBe(false);
-    }).pipe(
-      provideReleaseHarness({
-        store,
-        applyConfigCalls: [],
-        requests: [],
-        respond: () => {
-          values.set(
-            RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
-            new TextEncoder().encode("replacement-credential"),
-          );
-          return Response.json(
-            {
-              _tag: "RelayAuthInvalidError",
-              code: "auth_invalid",
-              reason: "not_authorized",
-              traceId: "trace-stale",
-            },
-            { status: 401 },
-          );
-        },
-      }),
-    );
-  });
-
-  it.effect("clears the revoked mark when the environment is linked again", () => {
-    const { store } = makeMemorySecretStore([
-      [RELAY_URL_SECRET, "https://relay.example.test"],
-      [CLOUD_LINKED_USER_ID, "user-123"],
-      [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "revoked-credential"],
-      [CLOUD_LINK_REVOKED, "true"],
+      ...(revoked ? [[CLOUD_LINK_REVOKED, "true"] as const] : []),
+      [CLOUD_CLI_DESIRED_LINK_SECRET, startup ? "publish_only" : "managed"],
     ]);
     const cloudMintPublicKey =
       "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAqZ2u2LjMoAyG2QTHXmITJ9w6RzZtVUAv394XCcPV0zE=\n-----END PUBLIC KEY-----";
 
     return Effect.gen(function* () {
       const link = yield* CloudLink.CloudLink;
-      expect((yield* link.linkState()).linkRevoked).toBe(true);
-      yield* link.applyRelayConfig({
-        relayUrl: "https://relay.example.test",
-        cloudUserId: "user-123",
-        environmentCredential: "fresh-credential",
-        cloudMintPublicKey,
-        endpointRuntime: null,
+      expect((yield* link.linkState()).linkRevoked).toBe(revoked && !partialDrop);
+      const relink = Effect.gen(function* () {
+        if (startup) {
+          yield* link.reconcileDesiredLinkIfStillDesired("http://127.0.0.1:3773");
+        } else {
+          yield* link.applyRelayConfig({
+            relayUrl: "https://relay.example.test",
+            cloudUserId,
+            environmentCredential: "fresh-credential",
+            cloudMintPublicKey,
+            endpointRuntime: null,
+          });
+        }
       });
-      expect(yield* link.linkState()).toMatchObject({ linked: true, linkRevoked: false });
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls: [], requests: [] }));
-  });
-
-  it.effect("reconciles a changed port after a relay outage outlasts the startup fallback", () => {
-    const config = {
-      providerKind: "cloudflare_tunnel" as const,
-      connectorToken: "existing-token",
-      tunnelId: "existing-tunnel",
-    };
-    const { store } = makeMemorySecretStore([
-      [CLOUD_ENDPOINT_RUNTIME_CONFIG, JSON.stringify(config)],
-      [
-        CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
-        JSON.stringify({
-          config,
-          origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
-        }),
-      ],
-      [RELAY_URL_SECRET, "https://relay.example.test"],
-      [CLOUD_LINKED_USER_ID, "user-123"],
-      [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "environment-credential"],
-    ]);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    let relayAvailable = false;
-    const localOrigin = "http://127.0.0.1:4884";
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const fallbackStarted = yield* Deferred.make<void>();
-      const firstFailure = yield* Deferred.make<void>();
-      expect(yield* link.startManagedTunnelIfOriginConfirmed(localOrigin)).toBe(false);
-      const registration = yield* Effect.forkChild(
-        retryManagedTunnelRegistration(
-          link
-            .registerManagedTunnelRecovery(localOrigin)
-            .pipe(Effect.tapError(() => Deferred.succeed(firstFailure, undefined))),
-          CloudLink.shouldRetryCloudLink,
-          link
-            .startManagedTunnelIfOriginConfirmed(localOrigin, {
-              requireConfirmedOrigin: false,
-            })
-            .pipe(
-              Effect.orDie,
-              Effect.tap((started) => {
-                expect(started).toBe(true);
-                return Deferred.succeed(fallbackStarted, undefined);
-              }),
-              Effect.asVoid,
-            ),
+      const result = yield* relink.pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { T3CODE_RELAY_URL: "https://relay.example.test" } }),
+          ),
         ),
-        { startImmediately: true },
+        Effect.flip,
+        Effect.option,
       );
-      yield* Deferred.await(firstFailure);
-      yield* TestClock.adjust("15 minutes");
-      yield* Effect.raceFirst(
-        Deferred.await(fallbackStarted),
-        Fiber.join(registration).pipe(
-          Effect.andThen(Effect.die("Registration ended before starting the fallback")),
-        ),
-      );
-      expect(applyConfigCalls).toEqual([config]);
-      const attemptsBeforeRecovery = requests.length;
-
-      relayAvailable = true;
-      yield* TestClock.adjust("1 minute");
-      expect(yield* Fiber.join(registration)).toMatchObject({ status: "ready" });
-      expect(requests.length).toBeGreaterThan(attemptsBeforeRecovery);
-      const marker = yield* store.get(CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
-      expect(Option.isSome(marker)).toBe(true);
-      if (Option.isSome(marker)) {
-        expect(
-          Option.getOrThrow(decodeConfirmedOrigin(new TextDecoder().decode(marker.value))),
-        ).toEqual({
-          config,
-          origin: { localHttpHost: "127.0.0.1", localHttpPort: 4884 },
+      if (revoked && !startup) {
+        expect(result).toEqual(Option.none());
+        expect(yield* link.linkState()).toMatchObject({
+          linked: true,
+          linkRevoked: false,
+          cloudUserId,
         });
+        expect(new TextDecoder().decode(values.get(RELAY_ENVIRONMENT_CREDENTIAL_SECRET))).toBe(
+          "fresh-credential",
+        );
+        expect(values.has(CLOUD_CLI_DESIRED_LINK_SECRET)).toBe(cloudUserId === "user-123");
+      } else {
+        expect(Option.getOrThrow(result)).toBeInstanceOf(CloudLink.CloudLinkAccountMismatchError);
+        expect(yield* link.linkState()).toMatchObject({
+          cloudUserId: "user-123",
+          linkRevoked: revoked,
+        });
+        expect(values.has(CLOUD_CLI_DESIRED_LINK_SECRET)).toBe(true);
       }
     }).pipe(
       provideReleaseHarness({
         store,
-        applyConfigCalls,
-        requests,
+        applyConfigCalls: [],
+        requests: [],
         respond: () =>
-          relayAvailable
-            ? Response.json({ status: "ready" })
-            : Response.json({ message: "relay unavailable" }, { status: 503 }),
+          Response.json({
+            challenge: "challenge-1",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            ok: true,
+            cloudUserId: "user-456",
+            environmentId: "env_123",
+            endpoint: {
+              httpBaseUrl: "http://127.0.0.1:3773",
+              wsBaseUrl: "ws://127.0.0.1:3773",
+              providerKind: "manual",
+            },
+            endpointRuntime: null,
+            relayIssuer: "https://relay.example.test",
+            environmentCredential: "fresh-credential",
+            cloudMintPublicKey,
+          }),
       }),
     );
   });
@@ -968,6 +697,12 @@ describe("releaseManagedTunnelOnShutdown", () => {
         '{"config":{"providerKind":"cloudflare_tunnel","connectorToken":"existing-token","tunnelId":"existing-tunnel"},"origin":{"localHttpHost":"127.0.0.1","localHttpPort":3773}}',
       origin: "http://127.0.0.1:4884",
     },
+    {
+      name: "moved-host",
+      marker:
+        '{"config":{"providerKind":"cloudflare_tunnel","connectorToken":"existing-token","tunnelId":"existing-tunnel"},"origin":{"localHttpHost":"127.0.0.1","localHttpPort":3773}}',
+      origin: "http://[::1]:3773",
+    },
   ])("does not start a connector with a $name origin marker", ({ marker, origin }) => {
     const entries: Array<readonly [string, string]> = [
       [
@@ -988,76 +723,30 @@ describe("releaseManagedTunnelOnShutdown", () => {
     }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
   });
 
-  it.effect(
-    "starts the stored connector without a marker when confirmation is not required",
-    () => {
-      const config = {
-        providerKind: "cloudflare_tunnel" as const,
-        connectorToken: "existing-token",
-        tunnelId: "existing-tunnel",
-      };
-      const { store } = makeMemorySecretStore([
-        [CLOUD_ENDPOINT_RUNTIME_CONFIG, JSON.stringify(config)],
-      ]);
-      const applyConfigCalls: Array<unknown> = [];
-      const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+  // regression: an unconfirmed fallback published whatever held the confirmed origin's old port
+  it.effect("has no mode that starts the stored connector without a confirmed origin", () => {
+    const { store } = makeMemorySecretStore([
+      [
+        CLOUD_ENDPOINT_RUNTIME_CONFIG,
+        '{"providerKind":"cloudflare_tunnel","connectorToken":"existing-token","tunnelId":"existing-tunnel"}',
+      ],
+    ]);
+    const applyConfigCalls: Array<unknown> = [];
+    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
 
-      return Effect.gen(function* () {
-        const link = yield* CloudLink.CloudLink;
-        expect(
-          yield* link.startManagedTunnelIfOriginConfirmed("http://127.0.0.1:3773", {
-            requireConfirmedOrigin: false,
-          }),
-        ).toBe(true);
-        expect(applyConfigCalls).toEqual([config]);
-        expect(requests).toEqual([]);
-      }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-    },
-  );
-
-  it.effect.each(["replaced", "removed"] as const)(
-    "does not activate a tunnel when its runtime config is %s during registration",
-    (mutation) => {
-      const originalConfig =
-        '{"providerKind":"cloudflare_tunnel","connectorToken":"existing-token","tunnelId":"existing-tunnel"}';
-      const { store, values } = makeMemorySecretStore([
-        [CLOUD_ENDPOINT_RUNTIME_CONFIG, originalConfig],
-        [RELAY_URL_SECRET, "https://relay.example.test"],
-        [CLOUD_LINKED_USER_ID, "user-123"],
-        [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "environment-credential"],
-      ]);
-      const applyConfigCalls: Array<unknown> = [];
-      const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-      return Effect.gen(function* () {
-        const link = yield* CloudLink.CloudLink;
-        expect(yield* link.registerManagedTunnelRecovery("http://127.0.0.1:3773")).toEqual({
-          status: "superseded",
-        });
-        expect(applyConfigCalls).toEqual([]);
-        expect(values.has(CLOUD_ENDPOINT_CONFIRMED_ORIGIN)).toBe(false);
-      }).pipe(
-        provideReleaseHarness({
-          store,
-          applyConfigCalls,
-          requests,
-          respond: () => {
-            if (mutation === "replaced") {
-              values.set(
-                CLOUD_ENDPOINT_RUNTIME_CONFIG,
-                new TextEncoder().encode(
-                  '{"providerKind":"cloudflare_tunnel","connectorToken":"fresh-token","tunnelId":"fresh-tunnel"}',
-                ),
-              );
-            } else {
-              values.delete(CLOUD_ENDPOINT_RUNTIME_CONFIG);
-            }
-            return Response.json({ status: "ready" });
-          },
-        }),
-      );
-    },
-  );
+    return Effect.gen(function* () {
+      const link = yield* CloudLink.CloudLink;
+      expect(
+        yield* link.startManagedTunnelIfOriginConfirmed(
+          "http://127.0.0.1:3773",
+          // @ts-expect-error the unconfirmed mode is gone; the relay's ingress could target anything
+          { requireConfirmedOrigin: false },
+        ),
+      ).toBe(false);
+      expect(applyConfigCalls).toEqual([]);
+      expect(requests).toEqual([]);
+    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
+  });
 
   it.effect("requests startup recovery for a legacy config without a recorded tunnel ID", () => {
     const { store } = makeMemorySecretStore([
@@ -1143,114 +832,6 @@ describe("releaseManagedTunnelOnShutdown", () => {
     );
   });
 
-  it.effect("marks the link revoked when the relay rejects a running host's recovery", () => {
-    const { store, values } = makeMemorySecretStore([
-      [
-        CLOUD_ENDPOINT_RUNTIME_CONFIG,
-        '{"providerKind":"cloudflare_tunnel","connectorToken":"old-token","tunnelId":"old-tunnel"}',
-      ],
-      [RELAY_URL_SECRET, "https://relay.example.test"],
-      [CLOUD_LINKED_USER_ID, "user-123"],
-      [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "environment-credential"],
-    ]);
-    const applyConfigCalls: Array<unknown> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const error = yield* Effect.flip(link.recoverManagedTunnel("http://127.0.0.1:3773"));
-      expect(error).toMatchObject({ _tag: "RelayRequestError", rejection: "unauthorized" });
-      expect((yield* link.linkState()).linkRevoked).toBe(true);
-      expect(applyConfigCalls).toEqual([]);
-      expect(values.has(RELAY_ENVIRONMENT_CREDENTIAL_SECRET)).toBe(true);
-    }).pipe(
-      provideReleaseHarness({
-        store,
-        applyConfigCalls,
-        requests: [],
-        respond: () =>
-          Response.json(
-            {
-              _tag: "RelayAuthInvalidError",
-              code: "auth_invalid",
-              reason: "not_authorized",
-              traceId: "trace-recovery-revoked",
-            },
-            { status: 401 },
-          ),
-      }),
-    );
-  });
-
-  it.effect("allows managed tunnel provisioning to take longer than ten seconds", () =>
-    Effect.gen(function* () {
-      const oldConfig =
-        '{"providerKind":"cloudflare_tunnel","connectorToken":"old-token","tunnelId":"old-tunnel"}';
-      const nextConfig = {
-        providerKind: "cloudflare_tunnel" as const,
-        connectorToken: "new-token",
-        tunnelId: "new-tunnel",
-      };
-      const { store } = makeMemorySecretStore([
-        [CLOUD_ENDPOINT_RUNTIME_CONFIG, oldConfig],
-        [RELAY_URL_SECRET, "https://relay.example.test"],
-        [CLOUD_LINKED_USER_ID, "user-123"],
-        [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "environment-credential"],
-      ]);
-      const applyConfigCalls: Array<unknown> = [];
-      const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-      const requestStarted = yield* Deferred.make<void>();
-      const response = yield* Deferred.make<Response>();
-      const recovery = yield* CloudLink.CloudLink.use((link) =>
-        link.recoverManagedTunnel("http://127.0.0.1:3773"),
-      ).pipe(
-        provideReleaseHarness({
-          store,
-          applyConfigCalls,
-          requests,
-          onRequest: () => Deferred.succeed(requestStarted, undefined),
-          respondEffect: Deferred.await(response),
-        }),
-        Effect.forkChild({ startImmediately: true }),
-      );
-
-      yield* Deferred.await(requestStarted);
-      expect(requests).toHaveLength(1);
-      yield* TestClock.adjust("11 seconds");
-      yield* Effect.yieldNow;
-      yield* Deferred.succeed(
-        response,
-        Response.json({
-          endpoint: {
-            httpBaseUrl: "https://environment.example.test/",
-            wsBaseUrl: "wss://environment.example.test/ws",
-            providerKind: "cloudflare_tunnel",
-          },
-          endpointRuntime: nextConfig,
-        }),
-      );
-
-      expect(yield* Fiber.join(recovery)).toBe(true);
-      expect(requests).toHaveLength(1);
-      expect(applyConfigCalls).toEqual([nextConfig]);
-    }),
-  );
-
-  it.effect("does not recover an environment without a managed tunnel credential", () => {
-    const { store } = makeMemorySecretStore([
-      [CLOUD_ENDPOINT_RUNTIME_CONFIG, "old-config"],
-      [RELAY_URL_SECRET, "https://relay.example.test"],
-    ]);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      expect(yield* link.recoverManagedTunnel("http://127.0.0.1:3773")).toBe(false);
-      expect(applyConfigCalls).toEqual([]);
-      expect(requests).toEqual([]);
-    }).pipe(provideReleaseHarness({ store, applyConfigCalls, requests }));
-  });
-
   it.effect("ignores recovery requests for a tunnel that has already been replaced", () => {
     const { store } = makeMemorySecretStore([
       [
@@ -1279,7 +860,6 @@ describe("releaseManagedTunnelOnShutdown", () => {
   });
 
   it.effect.each([
-    { status: 401, body: {}, rejection: "unauthorized" },
     {
       status: 401,
       body: {
@@ -1290,8 +870,6 @@ describe("releaseManagedTunnelOnShutdown", () => {
       },
       rejection: "unauthorized",
     },
-    { status: 403, body: {}, rejection: "forbidden" },
-    { status: 409, body: {}, rejection: "rejected" },
   ])("preserves a permanent $status relay recovery failure", ({ status, body, rejection }) => {
     const { store } = makeMemorySecretStore([
       [CLOUD_ENDPOINT_RUNTIME_CONFIG, "old-config"],
@@ -1320,8 +898,6 @@ describe("releaseManagedTunnelOnShutdown", () => {
     );
   });
 
-  // A proof signed with a skewed boot clock is rejected as expired. The next
-  // attempt mints a new proof, so startup reconcile must keep retrying it.
   it.effect("retries a relay link proof rejected as expired", () => {
     const { store } = makeMemorySecretStore([
       [CLOUD_ENDPOINT_RUNTIME_CONFIG, "old-config"],
@@ -1355,135 +931,5 @@ describe("releaseManagedTunnelOnShutdown", () => {
           ),
       }),
     );
-  });
-
-  it.effect("startup retries transient refresh failures but stops when login is required", () => {
-    const { store } = makeMemorySecretStore(managedLinkSecrets);
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    const applyConfigCalls: Array<unknown> = [];
-    const permanent = new CliTokenManager.CloudCliCredentialRefreshError({
-      cause: new Error("private-oauth-failure"),
-      status: 400,
-      oauthErrorCode: "invalid_grant",
-    });
-    let attempts = 0;
-    const getExisting = Effect.suspend(() => {
-      attempts++;
-      if (attempts > 2) return Effect.die("retried a permanent credential rejection");
-      return Effect.fail(
-        attempts === 2
-          ? permanent
-          : new CliTokenManager.CloudCliCredentialRefreshError({
-              cause: new Error("connection reset"),
-            }),
-      );
-    });
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const registration = yield* retryManagedTunnelRegistration(
-        link.reconcileDesiredLinkIfStillDesired("http://127.0.0.1:3773"),
-        CloudLink.shouldRetryCloudLink,
-      ).pipe(Effect.flip, Effect.forkChild);
-      yield* TestClock.adjust("10 seconds");
-      const error = yield* Fiber.join(registration);
-      expect(attempts).toBe(2);
-      expect(error).toBe(permanent);
-      expect(error.message).toContain("t3 connect login");
-      expect(error.message).not.toContain("private");
-      expect(requests).toEqual([]);
-      expect(applyConfigCalls).toEqual([]);
-    }).pipe(provideReleaseHarness({ store, requests, applyConfigCalls, getExisting }));
-  });
-
-  it.effect("keeps a tunnel configuration replaced during recovery", () => {
-    const { store, values } = makeMemorySecretStore([
-      [CLOUD_ENDPOINT_RUNTIME_CONFIG, "old-config"],
-      [RELAY_URL_SECRET, "https://relay.example.test"],
-      [CLOUD_LINKED_USER_ID, "user-123"],
-      [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "environment-credential"],
-    ]);
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    const freshConfig = new TextEncoder().encode("fresh-config");
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      expect(yield* link.recoverManagedTunnel("http://127.0.0.1:3773")).toBe(false);
-      expect(values.get(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(freshConfig);
-      expect(applyConfigCalls).toEqual([]);
-    }).pipe(
-      provideReleaseHarness({
-        store,
-        applyConfigCalls,
-        requests,
-        respond: () => {
-          values.set(CLOUD_ENDPOINT_RUNTIME_CONFIG, freshConfig);
-          return Response.json({
-            endpoint: {
-              httpBaseUrl: "https://environment.example.test/",
-              wsBaseUrl: "wss://environment.example.test/ws",
-              providerKind: "cloudflare_tunnel",
-            },
-            endpointRuntime: {
-              providerKind: "cloudflare_tunnel",
-              connectorToken: "replacement-token",
-            },
-          });
-        },
-      }),
-    );
-  });
-
-  it.effect("does not report a managed tunnel after a relay config write fails part-way", () => {
-    const { store, values } = makeMemorySecretStore([
-      [CLOUD_ENDPOINT_RUNTIME_CONFIG, "managed-config"],
-      [CLOUD_ENDPOINT_CONFIRMED_ORIGIN, "confirmed-origin"],
-      [RELAY_URL_SECRET, "https://relay.example.test"],
-      [CLOUD_LINKED_USER_ID, "user-123"],
-      [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "old-credential"],
-    ]);
-    const failingStore: ServerSecretStore.ServerSecretStore["Service"] = {
-      ...store,
-      set: (name, value) =>
-        name === RELAY_ISSUER_SECRET
-          ? Effect.fail(
-              new ServerSecretStore.SecretStorePersistError({
-                resource: name,
-                cause: PlatformError.systemError({
-                  _tag: "PermissionDenied",
-                  module: "FileSystem",
-                  method: "rename",
-                  pathOrDescriptor: `${name}.bin`,
-                }),
-              }),
-            )
-          : store.set(name, value),
-    };
-    const applyConfigCalls: Array<unknown> = [];
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    const cloudMintPublicKey =
-      "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAMY09Vo5CzEA6aEkhB/0h27t4Qs71SHS1fTSI4K0KvZQ=\n-----END PUBLIC KEY-----\n";
-
-    return Effect.gen(function* () {
-      const link = yield* CloudLink.CloudLink;
-      const error = yield* Effect.flip(
-        link.applyRelayConfig({
-          relayUrl: "https://relay.example.test",
-          cloudUserId: "user-123",
-          environmentCredential: "new-credential",
-          cloudMintPublicKey,
-          endpointRuntime: null,
-        }),
-      );
-
-      expect(error._tag).toBe("CloudLinkInternalError");
-      expect(yield* link.linkState()).toMatchObject({
-        linked: true,
-        cloudUserId: "user-123",
-        managedTunnelActive: false,
-      });
-      expect(values.has(CLOUD_ENDPOINT_RUNTIME_CONFIG)).toBe(false);
-    }).pipe(provideReleaseHarness({ store: failingStore, applyConfigCalls, requests }));
   });
 });

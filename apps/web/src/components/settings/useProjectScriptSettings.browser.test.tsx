@@ -5,7 +5,10 @@ import {
   ProjectId,
   type ProjectScript,
   type ResolvedKeybindingsConfig,
+  type ServerSettings,
+  type ServerSettingsPatch,
 } from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -89,6 +92,7 @@ function Probe(props: {
 async function renderSettings(
   keybindings: ResolvedKeybindingsConfig,
   scope: "project" | "environment" = "project",
+  scripts: readonly ProjectScript[] = [lint],
 ) {
   let settings: ProjectScriptSettings | undefined;
   const screen = await render(
@@ -98,12 +102,10 @@ async function renderSettings(
           environmentId,
           settings: {
             ...DEFAULT_SERVER_SETTINGS,
-            defaultProjectScripts: scope === "environment" ? [lint] : [],
+            defaultProjectScripts: scope === "environment" ? scripts : [],
           },
           keybindings,
-          ...(scope === "project"
-            ? { project: { id: ProjectId.make("project"), scripts: [lint] } }
-            : {}),
+          ...(scope === "project" ? { project: { id: ProjectId.make("project"), scripts } } : {}),
         },
       ]}
       onResult={(next) => (settings = next)}
@@ -160,71 +162,46 @@ describe("useProjectScriptSettings", () => {
     },
   );
 
-  it("saves a recorded action shortcut", async () => {
-    setup();
-    await using screen = await renderSettings([]);
-    const { submit } = screen.settings;
+  it.each(["delete", "reset"] as const)(
+    "removes the shortcut once when %s clears the action from every checkout",
+    async (change) => {
+      setup();
+      const checkouts = [ProjectId.make("checkout-a"), ProjectId.make("checkout-b")];
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        projectSettingsOverrides: Object.fromEntries(
+          checkouts.map((id) => [id, { defaultProjectScripts: [lint] }]),
+        ),
+      };
+      let saved: ServerSettings = settings;
+      commands.updateSettings.mockImplementation(
+        async ({ input }: { input: { patch: ServerSettingsPatch } }) =>
+          AsyncResult.success((saved = applyServerSettingsPatch(saved, input.patch))),
+      );
+      let hook: ProjectScriptSettings | undefined;
+      await using _screen = await render(
+        <Probe
+          targets={checkouts.map((id) => ({
+            environmentId,
+            settings,
+            keybindings: lintBinding,
+            project: { id, scripts: [] },
+          }))}
+          onResult={(next) => (hook = next)}
+        />,
+      );
 
-    const result = await submitInAct(submit, { keybinding: "mod+shift+k" });
+      await act(async () => {
+        await (change === "delete"
+          ? hook!.persist((current) => current.filter(({ id }) => id !== lint.id), lint.id, null)
+          : hook!.persist(() => null));
+      });
 
-    expect(result._tag).toBe("Success");
-    expect(commands.upsertKeybinding).toHaveBeenCalledWith({
-      environmentId,
-      input: expect.objectContaining({ key: "mod+shift+k", command: "script.lint.run" }),
-    });
-  });
-
-  it("removes a cleared action shortcut", async () => {
-    setup();
-    await using screen = await renderSettings(lintBinding);
-    const { submit } = screen.settings;
-
-    const result = await submitInAct(submit, { keybinding: null });
-
-    expect(result._tag).toBe("Success");
-    expect(commands.removeKeybinding).toHaveBeenCalledWith({
-      environmentId,
-      input: expect.objectContaining({ key: "mod+shift+k", command: "script.lint.run" }),
-    });
-    expect(commands.upsertKeybinding).not.toHaveBeenCalled();
-  });
-
-  it("replaces an explicitly changed action shortcut", async () => {
-    setup();
-    await using screen = await renderSettings(lintBinding);
-    const { submit } = screen.settings;
-
-    const result = await submitInAct(submit, { keybinding: "mod+shift+l" });
-
-    expect(result._tag).toBe("Success");
-    expect(commands.upsertKeybinding).toHaveBeenCalledExactlyOnceWith({
-      environmentId,
-      input: {
-        command: "script.lint.run",
-        key: "mod+shift+l",
-        replace: { command: "script.lint.run", key: "mod+shift+k" },
-      },
-    });
-    expect(commands.removeKeybinding).not.toHaveBeenCalled();
-  });
-
-  it("removes the shortcut when its action is deleted", async () => {
-    setup();
-    await using screen = await renderSettings(lintBinding);
-    const { persist } = screen.settings;
-
-    await act(async () => {
-      expect((await persist(() => []))._tag).toBe("Success");
-    });
-
-    expect(commands.updateSettings).toHaveBeenCalledExactlyOnceWith({
-      environmentId,
-      input: { patch: { projectSettingsOverrides: { project: { defaultProjectScripts: [] } } } },
-    });
-    expect(commands.removeKeybinding).toHaveBeenCalledExactlyOnceWith({
-      environmentId,
-      input: { key: "mod+shift+k", command: "script.lint.run" },
-    });
-    expect(commands.upsertKeybinding).not.toHaveBeenCalled();
-  });
+      expect(commands.updateSettings).toHaveBeenCalledTimes(2);
+      expect(commands.removeKeybinding).toHaveBeenCalledExactlyOnceWith({
+        environmentId,
+        input: expect.objectContaining({ command: "script.lint.run" }),
+      });
+    },
+  );
 });

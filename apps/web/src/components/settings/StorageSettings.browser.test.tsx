@@ -1,18 +1,17 @@
-import { act, render } from "../../../test/render";
+import { act, render, type Screen } from "../../../test/render";
 import { RegistryProvider } from "@effect/atom-react";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProjectId,
-  ThreadId,
-  type StorageCleanupReport,
-} from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, type StorageCleanupReport } from "@t3tools/contracts";
 import { type ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
 
 const state = vi.hoisted(() => ({
   settings: {} as typeof DEFAULT_SERVER_SETTINGS,
+  targets: [] as Array<{ environmentId: string; settings: typeof DEFAULT_SERVER_SETTINGS }>,
   run: vi.fn(),
+  update: vi.fn(),
   report: null as StorageCleanupReport | null,
 }));
 
@@ -40,11 +39,11 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 vi.mock(import("./SettingsScopeContext"), async (original) => ({
   ...(await original()),
   useSettingsScope: (() => {
-    const environment = {
-      environmentId: "env",
-      label: "Build workstation",
+    const environments = state.targets.map(({ environmentId, settings }) => ({
+      environmentId,
+      label: environmentId,
       serverConfig: {
-        settings: state.settings,
+        settings,
         environment: {
           capabilities: {
             storageCleanup: true,
@@ -53,12 +52,13 @@ vi.mock(import("./SettingsScopeContext"), async (original) => ({
           },
         },
       },
-    };
+    }));
     return {
-      scope: { kind: "environment" },
-      environments: [environment],
-      connectedEnvironments: [environment],
-      targets: [],
+      scope: { kind: "all", environmentIds: environments.map((entry) => entry.environmentId) },
+      environment: environments.length === 1 ? environments[0]! : null,
+      environments,
+      connectedEnvironments: environments,
+      targets: state.targets,
       target: null,
     };
   }) as never,
@@ -67,18 +67,24 @@ vi.mock(import("./useScopedSettings"), async (original) => ({
   ...(await original()),
   useScopedSettings: (() => state.settings) as never,
   useScopedSettingsMixed: () => false,
-  useUpdateScopedSettings: () => vi.fn(),
+  useScopedSettingsWriteAllowed: () => true,
+  useUpdateScopedSettings: () => state.update,
   useClearScopedSettings: () => vi.fn(),
 }));
-// The real page container needs a router and the real row reads write permission and
-// overrides from live environment state; this suite is about the cleanup panel.
 vi.mock(import("./settingsLayout"), async (original) => ({
   ...(await original()),
   SettingsPageContainer: (({ children }: { children: ReactNode }) => children) as never,
-  SettingsRow: ({ title, description, control, children }) => (
+  SettingsRow: ({ title, description, status, control, children }) => (
     <div>
       <h3>{title}</h3>
       {description}
+      {status && (
+        <div
+          data-testid={`${title === "Delete old browser artifacts" ? "artifact" : "logs"}-retention-status`}
+        >
+          {status}
+        </div>
+      )}
       {control}
       {children}
     </div>
@@ -90,7 +96,10 @@ vi.mock(import("../ui/toast"), async (original) => {
   return { ...actual, toastManager: { ...actual.toastManager, add: vi.fn() } };
 });
 
-import { StorageSettingsPanel } from "./StorageSettings";
+vi.mock("../chat/GlobalVoiceInputIndicator", () => ({ GlobalVoiceInputIndicator: () => null }));
+
+import { AppRouteModal } from "../AppRouteModal";
+import { StorageCleanupSections } from "./StorageSettings";
 
 function setup() {
   state.settings = {
@@ -107,146 +116,148 @@ function setup() {
     },
     projectSettingsOverrides: {},
   };
+  state.targets = ["env-a", "env-b"].map((environmentId) => ({
+    environmentId,
+    settings: state.settings,
+  }));
   state.report = null;
   state.run.mockReset();
+  state.update.mockReset();
 }
 
 const panel = () => (
   <RegistryProvider>
-    <StorageSettingsPanel />
+    <StorageCleanupSections />
   </RegistryProvider>
 );
-const deleteButton = (container: HTMLElement) =>
-  Array.from(container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Delete now",
-  )!;
 
-it.each(["machine-wide immediate", "project custom"])(
-  "runs cleanup when only %s settled retention is enabled",
-  async (scope) => {
-    setup();
-    if (scope === "machine-wide immediate") {
-      state.settings = {
-        ...state.settings,
-        storageCleanup: { ...state.settings.storageCleanup, worktreeSettledAfterDays: 0 },
-      };
-    } else {
-      state.settings = {
-        ...state.settings,
-        projectSettingsOverrides: {
-          [ProjectId.make("project")]: {
-            worktreeCleanup: {
-              mode: "custom",
-              rules: { ...state.settings.storageCleanup, worktreeSettledAfterDays: 7 },
-            },
-          },
-        },
-      };
-    }
-    const report: StorageCleanupReport = {
-      trigger: "manual",
-      startedAt: "2026-10-14T12:00:00.000Z",
-      finishedAt: "2026-10-14T12:00:01.000Z",
-      entries: [],
-      counts: { removed: 0, kept: 0, failed: 0 },
-      omittedCount: 0,
-      bytesFreed: 0,
-    };
-    let complete!: (result: { _tag: "Success"; value: StorageCleanupReport }) => void;
-    state.run.mockImplementation(() => new Promise((resolve) => (complete = resolve)));
-    await using screen = await render(panel());
-    const button = deleteButton(screen.container);
-
-    expect(button.disabled).toBe(false);
-    await act(async () => button.click());
-    expect(state.run).toHaveBeenCalledExactlyOnceWith({ environmentId: "env", input: {} });
-    expect(button.disabled).toBe(true);
-    expect(button.textContent).toBe("Deleting…");
-
-    await act(async () => complete({ _tag: "Success", value: report }));
-    expect(button.disabled).toBe(false);
-    expect(button.textContent).toBe("Delete now");
-  },
-);
-
-it("keeps cleanup disabled when settled retention and all other rules are off", async () => {
-  setup();
-  await using screen = await render(panel());
-  const button = deleteButton(screen.container);
-
-  expect(button.disabled).toBe(true);
-  await act(async () => button.click());
-  expect(state.run).not.toHaveBeenCalled();
-});
-
-it("shows orphan sizes and identifies failed worktrees with one connected machine", async () => {
-  setup();
+const rule = "Delete old browser artifacts";
+const ruleSwitch = (screen: Screen) => screen.getByRole("switch", { name: rule });
+const daysInput = (screen: Screen) => screen.getByLabelText(`${rule} in days`);
+const saves = () => state.update.mock.calls.map(([patch]) => patch.storageCleanup);
+const withSavedAge = (days: number) => {
   state.settings = {
     ...state.settings,
-    storageCleanup: { ...state.settings.storageCleanup, worktreeSettledAfterDays: 0 },
+    storageCleanup: { ...state.settings.storageCleanup, browserArtifactsAfterDays: days },
   };
-  state.report = {
-    trigger: "manual",
-    startedAt: "2026-10-14T12:00:00.000Z",
-    finishedAt: "2026-10-14T12:00:01.000Z",
-    entries: [
-      {
-        kind: "worktree",
-        outcome: "kept",
-        path: "/worktrees/repo/orphan",
-        projectPath: null,
-        threadId: null,
-        threadTitle: null,
-        reason: "No thread uses this folder, and it isn't a git worktree",
-        bytes: 6600000,
-        files: null,
-      },
-      {
-        kind: "worktree",
-        outcome: "failed",
-        path: "/worktrees/repo/thread-checkout",
-        projectPath: "/projects/repo",
-        threadId: ThreadId.make("thread"),
-        threadTitle: "Thread title",
-        reason: "Git index is locked. Status will resume when the index lock is removed.",
-        bytes: null,
-        files: null,
-      },
-    ],
-    counts: { removed: 0, kept: 1, failed: 1 },
-    omittedCount: 0,
-    bytesFreed: 0,
-  };
+};
+
+it("saves a newly enabled retention rule only once its age is committed", async () => {
+  setup();
   await using screen = await render(panel());
-  const { container } = screen;
-  const lastRun = Array.from(container.querySelectorAll("button")).find((button) =>
-    button.textContent?.includes("Last run"),
-  )!;
-  await act(async () => lastRun.click());
-  const titles = Array.from(container.querySelectorAll("h3"), (heading) => heading.textContent);
-  expect(titles).toContain("/worktrees/repo/orphan");
-  expect(titles).toContain("thread-checkout");
-  const failedRow = page.elementLocator(
-    page.getByRole("heading", { name: "thread-checkout", exact: true }).element().parentElement!,
+  await userEvent.click(ruleSwitch(screen));
+  expect(state.update).not.toHaveBeenCalled();
+  await expect.element(ruleSwitch(screen)).toBeChecked();
+  await expect.element(daysInput(screen)).toHaveFocus();
+
+  await userEvent.fill(daysInput(screen), "30");
+  await userEvent.keyboard("{Enter}");
+  expect(saves()).toEqual([{ browserArtifactsAfterDays: 30 }]);
+  await expect.element(daysInput(screen)).toHaveFocus();
+  await expect.element(ruleSwitch(screen)).toBeChecked();
+});
+
+it("discards an unsaved edit to a saved retention age on Escape without closing Settings", async () => {
+  setup();
+  withSavedAge(30);
+  await using _screen = await render(
+    <RegistryProvider>
+      <AppRouteModal label="Settings">
+        <StorageCleanupSections />
+      </AppRouteModal>
+    </RegistryProvider>,
+    { router: "/settings/storage" },
   );
-  await expect.element(failedRow.getByText("Build workstation", { exact: true })).toBeVisible();
-  await expect.element(failedRow.getByText("/projects/repo", { exact: true })).toBeVisible();
-  await expect
-    .element(failedRow.getByText("/worktrees/repo/thread-checkout", { exact: true }))
-    .toBeVisible();
-  await expect.element(failedRow.getByText("Thread title", { exact: true })).toBeVisible();
-  await expect
-    .element(
-      failedRow.getByText(
-        "Git index is locked. Status will resume when the index lock is removed.",
-        { exact: true },
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  const input = page.getByLabelText(`${rule} in days`);
+  await expect.element(settings).toHaveFocus();
+
+  for (const edit of ["1", "", "+"]) {
+    await userEvent.fill(input, edit);
+    await userEvent.keyboard("{Escape}");
+    await expect.element(settings).toHaveAttribute("data-open");
+    await expect.element(input).toHaveValue("30");
+    await expect.element(input).toHaveFocus();
+    expect(state.update).not.toHaveBeenCalled();
+  }
+
+  await userEvent.keyboard("5");
+  await expect.element(input).toHaveValue("5");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(settings).toHaveAttribute("data-open");
+  await expect.element(input).toHaveValue("30");
+  await expect.element(input).toHaveFocus();
+  expect(state.update).not.toHaveBeenCalled();
+
+  const paste = (text: string) =>
+    act(() => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      input
+        .element()
+        .dispatchEvent(
+          new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+        );
+    });
+
+  await paste("1");
+  await expect.element(input).toHaveValue("1");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(settings).toHaveAttribute("data-open");
+  await expect.element(input).toHaveValue("30");
+  await expect.element(input).toHaveFocus();
+  expect(state.update).not.toHaveBeenCalled();
+
+  await paste("+");
+  await expect.element(input).toHaveValue("30");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(settings).not.toBeInTheDocument();
+  expect(state.update).not.toHaveBeenCalled();
+});
+
+it("keeps Settings and the typed age open on an IME Escape", async () => {
+  setup();
+  withSavedAge(30);
+  await using _screen = await render(
+    <RegistryProvider>
+      <AppRouteModal label="Settings">
+        <StorageCleanupSections />
+      </AppRouteModal>
+    </RegistryProvider>,
+    { router: "/settings/storage" },
+  );
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  const input = page.getByLabelText(`${rule} in days`);
+  await userEvent.fill(input, "5");
+
+  for (const composition of [
+    { isComposing: true, keyCode: 27 },
+    { isComposing: false, keyCode: 229 },
+  ]) {
+    await act(() =>
+      input.element().dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          ...composition,
+          bubbles: true,
+          cancelable: true,
+        }),
       ),
-    )
-    .toBeVisible();
-  expect(titles).not.toContain("/worktrees/repo/thread-checkout");
-  expect(container.textContent).toContain(
-    "No thread uses this folder, and it isn't a git worktree",
-  );
-  expect(container.textContent).toContain("6.29 MB");
-  expect(container.textContent).toContain("0 B recovered.");
+    );
+    await expect.element(settings).toHaveAttribute("data-open");
+    await expect.element(input).toHaveValue("5");
+  }
+  expect(state.update).not.toHaveBeenCalled();
+});
+
+it("saves a stepped first age only once it is committed", async () => {
+  setup();
+  await using screen = await render(panel());
+  await userEvent.click(ruleSwitch(screen));
+  await userEvent.click(screen.getByRole("button", { name: `Increase ${rule}` }));
+  await userEvent.keyboard("{ArrowUp}");
+  await expect.element(daysInput(screen)).toHaveValue("10");
+  expect(state.update).not.toHaveBeenCalled();
+  await userEvent.keyboard("{Enter}");
+  expect(saves()).toEqual([{ browserArtifactsAfterDays: 10 }]);
 });

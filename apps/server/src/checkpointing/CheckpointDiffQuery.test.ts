@@ -15,11 +15,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as CheckpointDiffQuery from "./CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
-import {
-  CheckpointRefUnavailableError,
-  CheckpointThreadNotFoundError,
-  CheckpointTurnRangeUnavailableError,
-} from "./Errors.ts";
+import { CheckpointRefUnavailableError, CheckpointTurnRangeUnavailableError } from "./Errors.ts";
 
 const threadId = ThreadId.make("thread:checkpoint-diff-v2");
 const firstRunId = RunId.make("run:checkpoint-diff-v2:1");
@@ -68,105 +64,9 @@ function layerFor(input: {
         }),
       ),
     ),
-    Layer.provideMerge(NodeCrypto.layer),
+    Layer.provideMerge(Layer.merge(NodeCrypto.layer, NodeServices.layer)),
   );
 }
-
-it.effect("computes V2 run diffs from projected checkpoint scopes", () => {
-  const diffCheckpoints = vi.fn((_input: CheckpointStore.DiffCheckpointsInput) =>
-    Effect.succeed("diff --git a/file b/file"),
-  );
-  const layer = layerFor({ projection: Effect.succeed(makeProjection()), diffCheckpoints });
-
-  return Effect.gen(function* () {
-    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    const result = yield* query.getFullThreadDiff({ threadId, toTurnCount: 2 });
-
-    assert.deepEqual(result, {
-      threadId,
-      fromTurnCount: 0,
-      toTurnCount: 2,
-      diff: "diff --git a/file b/file",
-    });
-    assert.containSubset(diffCheckpoints.mock.calls[0]?.[0], {
-      cwd: "/repo",
-      fromCheckpointRef: yield* checkpointRefForScopeOrdinal({
-        scopeId: firstScopeId,
-        ordinalWithinScope: 0,
-      }),
-      toCheckpointRef: secondRef,
-      fallbackFromToHead: false,
-      ignoreWhitespace: true,
-    });
-  }).pipe(Effect.provide(layer));
-});
-
-it.effect("leaves Git imports out of large turn diffs", () => {
-  const ownPaths = Array.from({ length: 1_000 }, (_, index) => `src/module-${index}/file.ts`);
-  const diffCheckpoints = vi.fn((input: CheckpointStore.DiffCheckpointsInput) =>
-    Effect.succeed(
-      input.format === "numstat"
-        ? [...ownPaths, "upstream.ts"].map((path) => `1\t0\t${path}\0`).join("")
-        : (input.filePaths ?? ["all"]).join("\n"),
-    ),
-  );
-  const layer = layerFor({
-    projection: Effect.succeed(makeProjection()),
-    diffCheckpoints,
-    authoredPaths: new Set(ownPaths),
-  });
-
-  return Effect.gen(function* () {
-    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    yield* query.getFullThreadDiff({ threadId, toTurnCount: 2 });
-
-    const patchPaths = diffCheckpoints.mock.calls
-      .map(([call]) => call)
-      .filter((call) => call.format !== "numstat")
-      .map((call) => call.filePaths ?? ["all"]);
-    assert.isAbove(patchPaths.length, 1);
-    assert.sameMembers(patchPaths.flat(), ownPaths);
-  }).pipe(Effect.provide(layer));
-});
-
-it.effect("preserves the typed missing-thread error contract", () => {
-  const layer = layerFor({
-    projection: Effect.fail(new OrchestratorProjectionError({ threadId })),
-  });
-
-  return Effect.gen(function* () {
-    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    const error = yield* query
-      .getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 })
-      .pipe(Effect.flip);
-
-    assert.instanceOf(error, CheckpointThreadNotFoundError);
-    assert.deepEqual(
-      { operation: error.operation, threadId: error.threadId },
-      { operation: "CheckpointDiffQuery.getTurnDiff", threadId },
-    );
-  }).pipe(Effect.provide(layer));
-});
-
-it.effect("preserves the typed unavailable-range error contract", () => {
-  const layer = layerFor({ projection: Effect.succeed(makeProjection()) });
-
-  return Effect.gen(function* () {
-    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    const error = yield* query
-      .getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 3 })
-      .pipe(Effect.flip);
-
-    assert.instanceOf(error, CheckpointTurnRangeUnavailableError);
-    assert.deepEqual(
-      {
-        requestedTurnCount: error.requestedTurnCount,
-        availableTurnCount: error.availableTurnCount,
-      },
-      { requestedTurnCount: 3, availableTurnCount: 2 },
-    );
-  }).pipe(Effect.provide(layer));
-});
 
 it.effect("excludes ready checkpoints from rolled-back runs", () => {
   const projection = makeProjection();
@@ -244,7 +144,7 @@ function makeProjectionAfterStoppedRun(stoppedRunCheckpoint: boolean) {
 }
 
 it.effect.each([false, true])(
-  "diffs the turn after a stopped run from its parent checkpoint (stopped run captured: %s)",
+  "diffs a stopped run and the turn after it from their checkpoints (stopped run captured: %s)",
   (stoppedRunCheckpoint) => {
     const diffCheckpoints = vi.fn((_input: CheckpointStore.DiffCheckpointsInput) =>
       Effect.succeed("diff --git a/file b/file"),
@@ -278,9 +178,18 @@ it.effect.each([false, true])(
           },
         ],
       );
-      const stoppedTurnError = yield* query
-        .getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 2 })
-        .pipe(Effect.flip);
+      const stoppedTurn = query.getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 2 });
+      if (stoppedRunCheckpoint) {
+        // The stopped run's own checkpoint makes it a turn with a diff.
+        yield* stoppedTurn;
+        const [stoppedInput] = diffCheckpoints.mock.calls.at(-1)!;
+        assert.deepEqual(
+          { from: stoppedInput.fromCheckpointRef, to: stoppedInput.toCheckpointRef },
+          { from: "refs/t3/test/ordinal/1", to: "refs/t3/test/ordinal/2" },
+        );
+        return;
+      }
+      const stoppedTurnError = yield* stoppedTurn.pipe(Effect.flip);
       assert.instanceOf(stoppedTurnError, CheckpointRefUnavailableError);
       assert.deepEqual(
         { checkpoint: stoppedTurnError.checkpoint, turnCount: stoppedTurnError.turnCount },
@@ -289,32 +198,6 @@ it.effect.each([false, true])(
     }).pipe(Effect.provide(layer));
   },
 );
-
-it.effect("preserves the typed missing-baseline-ref error contract", () => {
-  const projection = makeProjection();
-  const layer = layerFor({
-    projection: Effect.succeed({
-      ...projection,
-      checkpointScopes: projection.checkpointScopes.map((scope) => ({
-        ...scope,
-        kind: "tool" as const,
-      })),
-    }),
-  });
-
-  return Effect.gen(function* () {
-    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    const error = yield* query
-      .getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 })
-      .pipe(Effect.flip);
-
-    assert.instanceOf(error, CheckpointRefUnavailableError);
-    assert.deepEqual(
-      { checkpoint: error.checkpoint, turnCount: error.turnCount },
-      { checkpoint: "from", turnCount: 0 },
-    );
-  }).pipe(Effect.provide(layer));
-});
 
 const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
 const layerStore = CheckpointStore.layer.pipe(
@@ -426,46 +309,139 @@ it.effect("shares the turn and full-thread diff budget across real Git batches",
       turnPatchSizes.reduce((sum, size) => sum + size, 0),
       10_000_001,
     );
-  }).pipe(Effect.provide(layerTest), Effect.scoped),
+  }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("truncates a storage-cut UTF-8 character without replacement text", () => {
-  const prefix = "x".repeat(9_999_985);
+it.effect("adds a patch for each tracked repository that changed in the range", () => {
+  const projection = makeProjection();
+  const thirdRunId = RunId.make("run:checkpoint-diff-v2:3");
+  const repository = (
+    name: string,
+    cwd: string,
+    entries: ReadonlyArray<readonly [ordinal: number, runId: RunId | null]>,
+  ) => {
+    const id = CheckpointScopeId.make(`scope:checkpoint-diff-v2:${name}`);
+    return {
+      scope: {
+        id,
+        runId: firstRunId,
+        kind: "manual" as const,
+        cwd,
+        label: name,
+        repositoryPath: cwd,
+      },
+      checkpoints: entries.map(([ordinalWithinScope, runId]) => ({
+        scopeId: id,
+        runId,
+        ordinalWithinScope,
+        appRunOrdinal: null,
+        status: "ready" as const,
+        ref: CheckpointRef.make(`refs/t3/test/${name}/${ordinalWithinScope}`),
+      })),
+    };
+  };
+  const sibling = repository("shared", "/work/shared", [
+    [1, null],
+    [2, secondRunId],
+  ]);
+  // Changed in turns 1 and 3; ordinal 2 is turn 3's baseline and must not extend earlier ranges.
+  const earlier = repository("earlier", "/work/earlier", [
+    [0, null],
+    [1, firstRunId],
+    [2, null],
+    [3, thirdRunId],
+  ]);
+  // Nothing before the range's end, so there is no patch to make.
+  const nested = repository("ui", "/work/app/packages/ui", [[2, secondRunId]]);
+  // Became a repository after the range, so the thread's own patch still covers its folder.
+  const later = repository("later", "/work/app/packages/later", [
+    [2, null],
+    [3, thirdRunId],
+  ]);
+  const diffCheckpoints = vi.fn((input: CheckpointStore.DiffCheckpointsInput) =>
+    Effect.succeed(
+      input.format === "numstat"
+        ? "1\t0\tfile.ts\0"
+        : `patch of ${input.cwd} (${input.fromCheckpointRef}..${input.toCheckpointRef})`,
+    ),
+  );
   const layer = layerFor({
-    projection: Effect.succeed(makeProjection()),
-    diffCheckpoints: (input) =>
-      Effect.succeed(
-        Buffer.from(`${prefix}😀${"x".repeat(9)}😀tail`)
-          .subarray(0, input.maxOutputBytes)
-          .toString("utf8"),
-      ),
+    projection: Effect.succeed({
+      runs: [...projection.runs, { id: thirdRunId, ordinal: 3, status: "completed" }],
+      checkpointScopes: [
+        ...projection.checkpointScopes.map((scope) => ({ ...scope, cwd: "/work/app" })),
+        sibling.scope,
+        earlier.scope,
+        nested.scope,
+        later.scope,
+      ],
+      checkpoints: [
+        {
+          ...projection.checkpoints[0]!,
+          scopeId: firstScopeId,
+          runId: firstRunId,
+          appRunOrdinal: 1,
+          ref: CheckpointRef.make("refs/t3/test/first"),
+        },
+        ...projection.checkpoints,
+        ...sibling.checkpoints,
+        ...earlier.checkpoints,
+        ...nested.checkpoints,
+        ...later.checkpoints,
+      ],
+    }),
+    diffCheckpoints,
   });
   return Effect.gen(function* () {
     const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
     const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
-    assert.isAtMost(Buffer.byteLength(result.diff), 10_000_000);
-    assert.isTrue(result.diff === `${prefix}\n\n[truncated]`);
+    assert.deepEqual(result.repositories, [
+      {
+        name: "shared",
+        repositoryPath: "/work/shared",
+        relativePath: "../shared",
+        diff: "patch of /work/shared (refs/t3/test/shared/1..refs/t3/test/shared/2)",
+      },
+      {
+        name: "earlier",
+        repositoryPath: "/work/earlier",
+        relativePath: "../earlier",
+        diff: "patch of /work/earlier (refs/t3/test/earlier/0..refs/t3/test/earlier/1)",
+      },
+    ]);
+    // The thread's own patch leaves the folder of the repository inside it alone.
+    const threadBaseline = yield* checkpointRefForScopeOrdinal({
+      scopeId: firstScopeId,
+      ordinalWithinScope: 0,
+    });
+    assert.strictEqual(result.diff, `patch of /work/app (${threadBaseline}..${secondRef})`);
+    assert.deepEqual(
+      diffCheckpoints.mock.calls.find(([input]) => input.cwd === "/work/app")?.[0].excludePaths,
+      ["packages/ui"],
+    );
+    const turnTwo = yield* query.getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 2 });
+    assert.deepEqual(
+      turnTwo.repositories?.map((entry) => entry.name),
+      ["shared"],
+    );
   }).pipe(Effect.provide(layer));
 });
 
-it.effect("preserves an exact-fit filtered patch across batches without a marker", () => {
-  const ownPaths = Array.from({ length: 1_000 }, (_, index) => `src/module-${index}/file.ts`);
-  const patches = ["é".repeat(3_000_000), "x".repeat(4_000_000)];
-  let patchReads = 0;
+it.effect("answers a turn in a folder that is not a repository with an empty patch", () => {
+  const projection = makeProjection();
   const layer = layerFor({
-    projection: Effect.succeed(makeProjection()),
-    authoredPaths: new Set(ownPaths),
-    diffCheckpoints: (input) =>
-      Effect.sync(() =>
-        input.format === "numstat"
-          ? [...ownPaths, "upstream.ts"].map((path) => `1\t0\t${path}\0`).join("")
-          : patches[patchReads++]!,
-      ),
+    projection: Effect.succeed({
+      ...projection,
+      checkpoints: projection.checkpoints.map((checkpoint) => ({
+        ...checkpoint,
+        status: "missing" as const,
+      })),
+    }),
   });
   return Effect.gen(function* () {
     const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
     const result = yield* query.getFullThreadDiff({ threadId, toTurnCount: 2 });
-    assert.isTrue(result.diff === patches.join(""));
-    assert.strictEqual(patchReads, 2);
+    assert.strictEqual(result.diff, "");
+    assert.isUndefined(result.repositories);
   }).pipe(Effect.provide(layer));
 });

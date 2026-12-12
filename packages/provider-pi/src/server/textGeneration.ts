@@ -16,6 +16,7 @@ import type { PiSettings } from "../settings.ts";
 
 import { makePiRpcConnection, piRecordField, piRecordString, resolvePiModelSlug } from "./rpc.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
+import { resolvePiEnvironment } from "./environment.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import { isPiThinkingLevel } from "./modelCapabilities.ts";
 import { runPiVersionCommand } from "./status.ts";
@@ -39,6 +40,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const processEnv = yield* resolvePiEnvironment(piSettings, environment);
 
   const runPiJson: TextGenerationOperations.Runner = Effect.fn("PiTextGeneration.runPiJson")(
     function* (request) {
@@ -66,7 +68,10 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         }
       }
 
-      const resolvedLaunchArgs = resolvePiLaunchArgs(piSettings.launchArgs);
+      const resolvedLaunchArgs = resolvePiLaunchArgs(
+        piSettings.launchArgs,
+        piSettings.trustProjectResources,
+      );
       if (!resolvedLaunchArgs.ok) {
         return yield* new TextGenerationError({
           operation,
@@ -75,7 +80,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
       }
       const launch = buildPiRpcLaunch({
         launchArgs: resolvedLaunchArgs.args,
-        environment,
+        environment: processEnv,
         mcpSession: undefined,
         extensionPath: undefined,
         ephemeral: true,

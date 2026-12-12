@@ -15,6 +15,10 @@
       "types": "./src/replayTranscript.ts",
       "import": "./src/replayTranscript.ts"
     },
+    "./recordingSpawner": {
+      "types": "./src/recordingSpawner.ts",
+      "import": "./src/recordingSpawner.ts"
+    },
     "./replayWorkspace": {
       "types": "./src/replayWorkspace.ts",
       "import": "./src/replayWorkspace.ts"

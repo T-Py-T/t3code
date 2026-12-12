@@ -10,6 +10,7 @@ import type {
   ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
 import {
+  canStopNativeWorkflow,
   type ChatAttachment,
   CommandId,
   isDelegatedAppThread,
@@ -1854,11 +1855,11 @@ const make = Effect.gen(function* () {
         task === undefined ||
         task.threadId !== input.threadId ||
         task.workflow === undefined ||
-        task.status !== "running"
+        (task.status !== "running" && !canStopNativeWorkflow(task))
       ) {
         return yield* new OrchestrationV2StopWorkflowError({ ...input, reason: "not-running" });
       }
-      if (task.origin !== "provider_native" || task.driver !== "claudeAgent") {
+      if (!canStopNativeWorkflow(task)) {
         return yield* new OrchestrationV2StopWorkflowError({ ...input, reason: "unsupported" });
       }
       const providerThreadId =

@@ -27,6 +27,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
+import { resolvePiEnvironment } from "./environment.ts";
 import {
   makePiRpcConnection,
   PiRpcError,
@@ -149,7 +150,7 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
 ) {
   const launch = buildPiRpcLaunch({
     launchArgs,
-    environment,
+    environment: yield* resolvePiEnvironment(piSettings, environment),
     mcpSession: undefined,
     extensionPath: undefined,
     ephemeral: true,
@@ -302,7 +303,7 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
 
 export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
   function* (piSettings: PiSettings, environment: NodeJS.ProcessEnv, cwd: string) {
-    const launchArgs = resolvePiLaunchArgs(piSettings.launchArgs);
+    const launchArgs = resolvePiLaunchArgs(piSettings.launchArgs, piSettings.trustProjectResources);
     if (!launchArgs.ok) {
       return yield* new PiRpcError({ operation: "launch", detail: launchArgs.message });
     }
@@ -338,13 +339,14 @@ export const runPiVersionCommand = Effect.fn("PiProviderStatus.runPiVersionComma
   cwd?: string,
 ) {
   const command = piSettings.binaryPath || "pi";
+  const processEnv = yield* resolvePiEnvironment(piSettings, environment);
   const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], {
-    env: environment,
+    env: processEnv,
   });
   return yield* spawnAndCollect(
     command,
     ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-      env: environment,
+      env: processEnv,
       shell: spawnCommand.shell,
       ...(cwd === undefined ? {} : { cwd }),
     }),
@@ -434,10 +436,11 @@ export const buildInitialPiProviderSnapshot = Effect.fn(
 
 export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function* (
   piSettings: PiSettings,
-  environment: NodeJS.ProcessEnv = process.env,
+  providedEnvironment: NodeJS.ProcessEnv = process.env,
   cwd?: string,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
+  const environment = yield* resolvePiEnvironment(piSettings, providedEnvironment);
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const fallbackModels = piModelsFromSettings(piSettings.customModels);
 
@@ -558,7 +561,10 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     });
   }
 
-  const resolvedLaunchArgs = resolvePiLaunchArgs(piSettings.launchArgs);
+  const resolvedLaunchArgs = resolvePiLaunchArgs(
+    piSettings.launchArgs,
+    piSettings.trustProjectResources,
+  );
   if (!resolvedLaunchArgs.ok) {
     return buildServerProvider({
       presentation: PI_PRESENTATION,

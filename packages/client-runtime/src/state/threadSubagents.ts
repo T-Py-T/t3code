@@ -1,5 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import {
+  canStopNativeWorkflow,
   isOrchestrationV2WorkActive,
   type EnvironmentId,
   type NodeId,
@@ -207,10 +208,7 @@ export function resolveSubagentStopTarget(
 ) {
   if (!isActiveSubagentStatus(subagent.status)) return null;
   if (subagent.workflow !== undefined) {
-    return subagent.status === "running" &&
-      subagent.origin === "provider_native" &&
-      subagent.driver === "claudeAgent" &&
-      Boolean(subagent.nativeTaskRef?.nativeId)
+    return canStopNativeWorkflow(subagent)
       ? {
           kind: "workflow" as const,
           input: { threadId: subagent.threadId, subagentId: subagent.id },

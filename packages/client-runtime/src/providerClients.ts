@@ -14,6 +14,8 @@ import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
+import { atomicClient } from "@t3tools/provider-atomic/client";
+import { ompClient } from "@t3tools/provider-omp/client";
 
 // OpenRouter's Ink and Cloud glyphs from https://openrouter.ai/brand.
 export const openRouterIcon: ProviderIcon = {
@@ -76,6 +78,8 @@ export const providerClients = makeProviderClientRegistry([
   kiroClient,
   museClient,
   piClient,
+  atomicClient,
+  ompClient,
   acpRegistryClient,
 ]);
 

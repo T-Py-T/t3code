@@ -60,6 +60,8 @@
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
         "scripts/probe-claude-fork-local-rollback-replay.ts",
+        "scripts/record-atomic-rpc-replay-fixture.ts",
+        "scripts/record-omp-rpc-replay-fixture.ts",
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",

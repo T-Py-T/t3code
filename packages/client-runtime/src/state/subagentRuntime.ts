@@ -77,6 +77,10 @@ export interface RuntimeSubagent {
   readonly phases: ReadonlyArray<SubagentWorkflowPhase>;
   readonly runHandles: SubagentRunHandles | null;
   readonly childThreadId: string | null;
+  readonly nativeTaskId?: string | undefined;
+  readonly dependsOnTaskIds?: ReadonlyArray<string> | undefined;
+  readonly nativeStatus?: OrchestrationV2SubagentWorkflow["agents"][number]["nativeStatus"];
+  readonly blockedReason?: string | undefined;
   readonly recentActivity: ReadonlyArray<SubagentActivityEntry>;
   readonly firstSeenAt: string;
   readonly startedAt: string | null;
@@ -159,12 +163,20 @@ export interface SubagentWorkflowGroup {
 
 function workflowUsage(source: {
   readonly totalTokens?: number | undefined;
+  readonly inputTokens?: number | undefined;
+  readonly cachedInputTokens?: number | undefined;
+  readonly outputTokens?: number | undefined;
   readonly toolCalls?: number | undefined;
   readonly durationMs?: number | undefined;
 }): SubagentUsage | null {
   if (source.totalTokens === undefined) return null;
   return {
     totalTokens: source.totalTokens,
+    ...(source.inputTokens === undefined ? {} : { inputTokens: source.inputTokens }),
+    ...(source.cachedInputTokens === undefined
+      ? {}
+      : { cachedInputTokens: source.cachedInputTokens }),
+    ...(source.outputTokens === undefined ? {} : { outputTokens: source.outputTokens }),
     ...(source.toolCalls === undefined ? {} : { toolUses: source.toolCalls }),
     ...(source.durationMs === undefined ? {} : { durationMs: source.durationMs }),
   };
@@ -174,18 +186,34 @@ function isoFromEpochMillis(value: number | undefined): string | null {
   return value === undefined ? null : DateTime.formatIso(DateTime.makeUnsafe(value));
 }
 
+function workflowMemberStatus(
+  agent: OrchestrationV2SubagentWorkflow["agents"][number],
+): RuntimeSubagentStatus {
+  switch (agent.nativeStatus) {
+    case undefined:
+      return agent.state === "queued" ? "pending" : agent.state;
+    case "paused":
+      return "waiting";
+    case "abandoned":
+      return "cancelled";
+    default:
+      return agent.nativeStatus;
+  }
+}
+
 function workflowMembersToRuntime(
   coordinator: RuntimeSubagent,
   workflow: OrchestrationV2SubagentWorkflow,
 ): ReadonlyArray<RuntimeSubagent> {
   return workflow.agents.map((agent) => {
+    const memberStatus = workflowMemberStatus(agent);
+    // Native workflows can run or wait for input after their coordinator settles.
     const status =
-      (agent.state === "queued" || agent.state === "running") &&
+      agent.nativeStatus === undefined &&
+      isActiveSubagentStatus(memberStatus) &&
       isTerminalSubagentStatus(coordinator.status)
         ? coordinator.status
-        : agent.state === "queued"
-          ? "pending"
-          : agent.state;
+        : memberStatus;
     const failed = status === "failed";
     const startedAt = isoFromEpochMillis(agent.startedAt);
     const completedAt = isTerminalSubagentStatus(status)
@@ -196,16 +224,30 @@ function workflowMembersToRuntime(
       : null;
     return {
       ...coordinator,
-      id: `${coordinator.id}:agent:${agent.index}`,
+      id:
+        agent.nativeTaskId === undefined
+          ? `${coordinator.id}:agent:${agent.index}`
+          : `${coordinator.id}:task:${agent.nativeTaskId}`,
       kind: "workflow_agent" as const,
       title: agent.label,
+      role: agent.role ?? null,
       model: agent.model ?? null,
       effort: agent.effort ?? null,
       ...(agent.speed === undefined ? {} : { speed: agent.speed }),
+      lastToolName: agent.lastToolName ?? null,
+      outputFile: agent.transcriptPath ?? null,
+      ...(agent.nativeTaskId === undefined ? {} : { nativeTaskId: agent.nativeTaskId }),
+      ...(agent.dependsOnTaskIds === undefined
+        ? {}
+        : {
+            dependsOnTaskIds: agent.dependsOnTaskIds.map((id) => `${coordinator.id}:task:${id}`),
+          }),
+      ...(agent.nativeStatus === undefined ? {} : { nativeStatus: agent.nativeStatus }),
+      ...(agent.blockedReason === undefined ? {} : { blockedReason: agent.blockedReason }),
       status,
       activationCount: agent.attempt ?? 1,
       usage: workflowUsage(agent),
-      progress: agent.prompt ?? null,
+      progress: agent.blockedReason ?? agent.prompt ?? null,
       result: failed ? null : (agent.result ?? null),
       error: failed ? (agent.result ?? null) : null,
       parentAgentId: coordinator.id,
@@ -260,35 +302,56 @@ export function projectedSubagentsToRuntime(
     readonly progress?: string | undefined;
     readonly childThreadId?: string | null | undefined;
     readonly workflow?: OrchestrationV2SubagentWorkflow | undefined;
+    readonly activity?: OrchestrationV2Subagent["activity"];
+    readonly nativeTaskRef?: OrchestrationV2Subagent["nativeTaskRef"];
+    readonly providerInstanceId?: OrchestrationV2Subagent["providerInstanceId"];
+    readonly providerThreadId?: OrchestrationV2Subagent["providerThreadId"];
+    readonly threadId?: OrchestrationV2Subagent["threadId"];
     readonly result: string | null;
     readonly startedAt: DateTime.Utc | null;
     readonly completedAt: DateTime.Utc | null;
     readonly updatedAt: DateTime.Utc;
   }>,
 ): ReadonlyArray<RuntimeSubagent> {
+  const nativeTaskKey = (subagent: (typeof subagents)[number], nativeId: string) =>
+    JSON.stringify([
+      subagent.threadId,
+      subagent.providerInstanceId,
+      subagent.providerThreadId,
+      subagent.nativeTaskRef?.driver,
+      nativeId,
+    ]);
+  const idsByNativeTask = new Map<string, string>();
+  for (const subagent of subagents) {
+    const nativeId = subagent.nativeTaskRef?.nativeId;
+    if (nativeId != null) idsByNativeTask.set(nativeTaskKey(subagent, nativeId), subagent.id);
+  }
   return subagents.flatMap((subagent) => {
     const updatedAt = DateTime.formatIso(subagent.updatedAt);
     const startedAt = subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt);
     const firstSeenAt = startedAt ?? updatedAt;
-    const { workflow } = subagent;
+    const { workflow, activity } = subagent;
     const runHandles = workflow?.runHandles ?? null;
     const coordinator = {
       id: subagent.id,
       kind: workflow === undefined ? "subagent" : "workflow",
       title: subagent.title ?? promptTitle(subagent.prompt),
-      role: null,
+      role: activity?.role ?? null,
       model: subagent.model,
       effort: null,
       status: subagent.status,
       activationCount: 1,
-      usage: workflow === undefined ? null : workflowUsage(workflow),
+      usage: workflowUsage(workflow ?? activity ?? {}),
       progress: subagent.progress ?? null,
-      lastToolName: null,
+      lastToolName: activity?.lastToolName ?? null,
       result: subagent.result,
       error: subagent.status === "failed" ? (subagent.result ?? null) : null,
-      outputFile: null,
-      parentAgentId: null,
-      agentIndex: null,
+      outputFile: activity?.transcriptPath ?? null,
+      parentAgentId:
+        activity?.parentTaskId === undefined
+          ? null
+          : (idsByNativeTask.get(nativeTaskKey(subagent, activity.parentTaskId)) ?? null),
+      agentIndex: activity?.agentIndex ?? null,
       phaseIndex: null,
       phaseTitle: null,
       attempt: null,

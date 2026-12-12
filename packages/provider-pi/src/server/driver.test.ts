@@ -1,7 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+  type ResolvedProviderInstanceEnvironment,
+} from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -22,6 +26,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type { PiSettings } from "../settings.ts";
 import { PiDriver } from "./driver.ts";
+import { piUsageReader } from "./usage.ts";
 
 const layerTest = Layer.mergeAll(
   TestProviderHost.layer({
@@ -120,17 +125,57 @@ const makePiSpawner = Effect.fnUntraced(function* (
   return { spawner, launches, pendingCommand };
 });
 
-const create = (config: Partial<PiSettings> = {}, enabled = true) =>
+const create = (
+  config: Partial<PiSettings> = {},
+  enabled = true,
+  environment: ResolvedProviderInstanceEnvironment = [],
+) =>
   PiDriver.create({
     instanceId: ProviderInstanceId.make("pi-workspace-test"),
     displayName: "My Pi",
     accentColor: "#abcdef",
-    environment: [{ name: "PI_CODING_AGENT_DIR", value: "/isolated-pi", sensitive: false }],
+    environment: [
+      { name: "PI_CODING_AGENT_DIR", value: "/isolated-pi", sensitive: false },
+      ...environment,
+    ],
     enabled,
     config: { ...PiDriver.defaultConfig(), binaryPath: "custom-pi", ...config },
   });
 
 it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+  it.effect(
+    "uses an imported agent directory for workspace discovery and usage instead of ambient Pi state",
+    () =>
+      Effect.gen(function* () {
+        const { spawner, launches } = yield* makePiSpawner();
+        const config = {
+          ...PiDriver.defaultConfig(),
+          agentDir: "/workspace/pi-work",
+          trustProjectResources: false,
+        };
+        const instance = yield* create(config).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        yield* instance.snapshotForCwd!("/first");
+        const launch = launches.find((entry) => entry.options.cwd === "/first");
+        assert.equal(launch?.options.env?.PI_CODING_AGENT_DIR, "/workspace/pi-work");
+        assert.include(launch?.args ?? [], "--no-approve");
+        assert.equal(piUsageReader.kind, "transcripts");
+        if (piUsageReader.kind !== "transcripts") return;
+        const path = yield* Path.Path;
+        const directories = yield* piUsageReader.directories(
+          {
+            instanceId: instance.instanceId,
+            config,
+            environment: { PI_CODING_AGENT_DIR: "/isolated-pi" },
+            configured: true,
+          },
+          { awaitRefresh: false },
+        );
+        assert.deepEqual(directories, [{ dir: path.resolve(config.agentDir, "sessions") }]);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps each workspace's skills and commands separate from the machine catalog", () =>
     Effect.gen(function* () {
       const { spawner, launches } = yield* makePiSpawner();
@@ -257,9 +302,10 @@ it.layer(layerTest)("PiDriver maintenance", (it) => {
         );
         yield* fileSystem.chmod(wrapper, 0o755);
         const { spawner } = yield* makePiSpawner();
-        const instance = yield* create({ binaryPath: wrapper }).pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        );
+        // Ambient package-manager probes are not part of this native RPC fixture.
+        const instance = yield* create({ binaryPath: wrapper }, true, [
+          { name: "PATH", value: path.dirname(wrapper), sensitive: false },
+        ]).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
         const capabilities = yield* instance.snapshot.resolveMaintenance();
 

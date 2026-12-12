@@ -1059,6 +1059,25 @@ export const OrchestrationV2WorkflowAgent = Schema.Struct({
   agentId: Schema.optional(TrimmedNonEmptyString),
   childThreadId: Schema.optional(ThreadId),
   state: Schema.Literals(["queued", "running", "completed", "failed"]),
+  nativeTaskId: Schema.optional(TrimmedNonEmptyString),
+  dependsOnTaskIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  // Keep the four-state fallback readable by independently upgraded clients.
+  nativeStatus: Schema.optional(
+    Schema.Literals([
+      "pending",
+      "running",
+      "waiting",
+      "paused",
+      "completed",
+      "failed",
+      "cancelled",
+      "abandoned",
+    ]),
+  ),
+  blockedReason: Schema.optional(TrimmedNonEmptyString),
+  role: Schema.optional(TrimmedNonEmptyString),
+  lastToolName: Schema.optional(TrimmedNonEmptyString),
+  transcriptPath: Schema.optional(TrimmedNonEmptyString),
   phaseIndex: Schema.optional(NonNegativeInt),
   phaseTitle: Schema.optional(TrimmedNonEmptyString),
   model: Schema.optional(TrimmedNonEmptyString),
@@ -1164,6 +1183,21 @@ export const OrchestrationV2Subagent = Schema.Struct({
   ]),
   progress: Schema.optional(Schema.String),
   workflow: Schema.optional(OrchestrationV2SubagentWorkflow),
+  activity: Schema.optional(
+    Schema.Struct({
+      role: Schema.optional(TrimmedNonEmptyString),
+      lastToolName: Schema.optional(TrimmedNonEmptyString),
+      totalTokens: Schema.optional(NonNegativeInt),
+      inputTokens: Schema.optional(NonNegativeInt),
+      cachedInputTokens: Schema.optional(NonNegativeInt),
+      outputTokens: Schema.optional(NonNegativeInt),
+      toolCalls: Schema.optional(NonNegativeInt),
+      durationMs: Schema.optional(NonNegativeInt),
+      transcriptPath: Schema.optional(TrimmedNonEmptyString),
+      parentTaskId: Schema.optional(TrimmedNonEmptyString),
+      agentIndex: Schema.optional(NonNegativeInt),
+    }),
+  ),
   result: Schema.NullOr(Schema.String),
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -1173,6 +1207,22 @@ export const OrchestrationV2Subagent = Schema.Struct({
   resultOmitted: DedupedBodyMarker,
 });
 export type OrchestrationV2Subagent = typeof OrchestrationV2Subagent.Type;
+
+export function canStopNativeWorkflow(
+  task: Pick<
+    OrchestrationV2Subagent,
+    "driver" | "origin" | "status" | "nativeTaskRef" | "workflow"
+  >,
+): boolean {
+  const custom = task.driver === "atomic" || task.driver === "omp";
+  return (
+    task.workflow !== undefined &&
+    task.origin === "provider_native" &&
+    (custom || task.driver === "claudeAgent") &&
+    (custom ? isOrchestrationV2WorkActive(task.status) : task.status === "running") &&
+    Boolean(task.nativeTaskRef?.nativeId)
+  );
+}
 
 export function isOrchestrationV2WorkActive(
   status: OrchestrationV2ExecutionNode["status"],

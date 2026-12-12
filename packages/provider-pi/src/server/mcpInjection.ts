@@ -103,13 +103,17 @@ function normalizePiBuiltInEqualsArguments(args: ReadonlyArray<string>): Readonl
   });
 }
 
-export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution {
+export function resolvePiLaunchArgs(
+  launchArgs: string,
+  trustProjectResources?: boolean,
+): PiLaunchArgsResolution {
   // Pi treats equals-form tokens as extension flags; split only known built-ins.
   const args = normalizePiBuiltInEqualsArguments(
     tokenizeCliArgs(trimUnescapedCliArgEdges(launchArgs)),
   );
   let hasProvider = false;
   let hasModel = false;
+  let hasProjectTrust = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === undefined) continue;
@@ -137,6 +141,7 @@ export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution 
       continue;
     }
     if (PI_ARGUMENTS_WITHOUT_VALUES.has(arg) || (arg.startsWith("--") && arg.includes("="))) {
+      if (["--approve", "-a", "--no-approve", "-na"].includes(arg)) hasProjectTrust = true;
       continue;
     }
     if (arg.startsWith("--")) {
@@ -161,7 +166,13 @@ export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution 
   if (hasProvider && !hasModel) {
     return { ok: false, message: "Pi launch argument '--provider' requires '--model'." };
   }
-  return { ok: true, args };
+  return {
+    ok: true,
+    args:
+      hasProjectTrust || trustProjectResources === undefined
+        ? args
+        : [trustProjectResources ? "--approve" : "--no-approve", ...args],
+  };
 }
 
 function bearerTokenFromAuthorizationHeader(header: string): string {
